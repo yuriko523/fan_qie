@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-label="默认小番茄头像">
+  <defs>
+    <radialGradient id="avatar-bg" cx="50%" cy="34%" r="82%">
+      <stop offset="0" stop-color="#FFF9EF"/>
+      <stop offset="1" stop-color="#F2E3CE"/>
+    </radialGradient>
+    <radialGradient id="avatar-tomato" cx="34%" cy="25%" r="88%">
+      <stop offset="0" stop-color="#F79A78"/>
+      <stop offset="0.46" stop-color="#E96A4E"/>
+      <stop offset="1" stop-color="#C74B34"/>
+    </radialGradient>
+    <linearGradient id="avatar-leaf" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#7E986F"/>
+      <stop offset="1" stop-color="#486146"/>
+    </linearGradient>
+    <filter id="avatar-soft" x="-20%" y="-20%" width="140%" height="140%">
+      <feGaussianBlur in="SourceAlpha" stdDeviation="5"/>
+      <feOffset dy="7"/>
+      <feComponentTransfer>
+        <feFuncA type="linear" slope="0.2"/>
+      </feComponentTransfer>
+      <feMerge>
+        <feMergeNode/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+  <circle cx="128" cy="128" r="128" fill="url(#avatar-bg)"/>
+  <circle cx="128" cy="128" r="117" fill="none" stroke="#E6D5BE" stroke-width="2" stroke-dasharray="3 7" stroke-linecap="round"/>
+  <g filter="url(#avatar-soft)">
+    <ellipse cx="128" cy="151" rx="78" ry="72" fill="url(#avatar-tomato)"/>
+  </g>
+  <ellipse cx="94" cy="117" rx="25" ry="13" fill="#FFE6DA" opacity="0.34" transform="rotate(-28 94 117)"/>
+  <g fill="url(#avatar-leaf)">
+    <path d="M128 94 C113 74 91 63 67 68 C76 87 98 99 122 99 Z"/>
+    <path d="M128 94 C144 72 168 61 191 65 C181 86 160 99 134 99 Z"/>
+    <path d="M127 92 C127 68 138 45 160 32 C170 54 160 79 136 96 Z"/>
+    <path d="M125 92 C119 68 104 48 82 40 C77 61 92 83 118 96 Z" opacity="0.9"/>
+  </g>
+  <g fill="none" stroke="#DDE7D3" stroke-width="1.6" stroke-linecap="round" opacity="0.55">
+    <path d="M124 90 C104 80 88 73 74 70"/>
+    <path d="M132 90 C152 80 168 72 183 68"/>
+    <path d="M131 88 C139 72 147 56 156 43"/>
+  </g>
+  <path d="M128 77 C127 86 127 93 128 100" stroke="#41563F" stroke-width="5" stroke-linecap="round" fill="none"/>
+  <circle cx="99" cy="147" r="8" fill="#432F29"/>
+  <circle cx="157" cy="147" r="8" fill="#432F29"/>
+  <circle cx="102" cy="144" r="2.4" fill="#FFF7EE"/>
+  <circle cx="160" cy="144" r="2.4" fill="#FFF7EE"/>
+  <ellipse cx="80" cy="172" rx="13" ry="7" fill="#F8AE96" opacity="0.8"/>
+  <ellipse cx="176" cy="172" rx="13" ry="7" fill="#F8AE96" opacity="0.8"/>
+  <path d="M116 171 Q128 184 140 171" fill="none" stroke="#53362D" stroke-width="4.2" stroke-linecap="round"/>
+</svg>

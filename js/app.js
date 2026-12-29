@@ -1,0 +1,1668 @@
+import {
+  APP_NAME,
+  APP_VERSION,
+  LINE_MAX_LENGTH,
+  MAX_AVOID_REPEAT,
+  MAX_DURATION_MINUTES,
+  MIN_AVOID_REPEAT,
+  MIN_DURATION_MINUTES,
+  SCENES,
+  SCENE_IDS,
+  SCENE_NAMES,
+  loadStore,
+  saveStore,
+} from './data.js';
+import {
+  completedSessionRecord,
+  createRunningSession,
+  isDue,
+  pauseSession,
+  progress,
+  remainingMs,
+  resumeSession,
+} from './timer.js';
+import { drawLine } from './dialogue.js';
+import { computeStats } from './stats.js';
+import {
+  buildBackup,
+  mergeImport,
+  normalizeBackup,
+  overwriteImport,
+  summarizeImport,
+} from './backup.js';
+import {
+  durationParts,
+  escapeHtml,
+  formatClock,
+  formatHomeDate,
+  formatLocalDateTime,
+  formatMinutes,
+  formatMonthLabel,
+  formatWeekRange,
+  greetingFor,
+  isValidImageUrl,
+  uid,
+} from './utils.js';
+
+const ROUTES = ['home', 'focus', 'forest', 'stats', 'settings', 'lines'];
+const PRIMARY_TABS = ['forest', 'stats', 'settings'];
+const DEFAULT_AVATAR = './assets/avatar-default.svg';
+const RING_RADIUS = 132;
+const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS;
+const PRESETS = [
+  { minutes: 15, num: '15', unit: '分钟', tag: '短一点' },
+  { minutes: 25, num: '25', unit: '分钟', tag: '刚刚好' },
+  { minutes: 60, num: '1', unit: '小时', tag: '沉浸一会儿' },
+  { minutes: 120, num: '2', unit: '小时', tag: '深度专注' },
+];
+const NAV_ITEMS = [
+  { route: 'forest', label: '森林', icon: 'tree' },
+  { route: 'stats', label: '统计', icon: 'chart' },
+  { route: 'settings', label: '设置', icon: 'sliders' },
+];
+const SPRIG_SVG = `
+  <svg class="circle-sprig" viewBox="0 0 72 42" aria-hidden="true">
+    <path d="M34 37C26 25 16 21 4 22c5 10 15 16 28 16Z" fill="#4F6750"/>
+    <path d="M36 36c2-12 12-21 28-23-1 13-12 22-28 23Z" fill="#70886A"/>
+    <path d="M35 38c1-8 2-15 5-22" fill="none" stroke="#3E5542" stroke-width="2.6" stroke-linecap="round"/>
+    <path d="M33 38c-1-5-2-9-5-13" fill="none" stroke="#3E5542" stroke-width="2.2" stroke-linecap="round"/>
+  </svg>`;
+
+let store = loadStore();
+let route = 'home';
+let linesScene = 'start';
+let celebration = null;
+let wakeLock = null;
+let wakeLockPending = false;
+let audioCtx = null;
+let deferredInstallPrompt = null;
+let lastDocumentTitle = '';
+let storagePersistRequested = false;
+
+/* ------------------------------------------------------------------ */
+/* Small view helpers                                                  */
+/* ------------------------------------------------------------------ */
+
+function icon(name, extraClass = '') {
+  return `<svg class="icon ${extraClass}" aria-hidden="true"><use href="#i-${name}"></use></svg>`;
+}
+
+function avatarImg(url = '', alt = '') {
+  const custom = Boolean(url);
+  const src = custom ? url : DEFAULT_AVATAR;
+  return `<img class="avatar-img" src="${escapeHtml(src)}" alt="${escapeHtml(alt)}" draggable="false"${
+    custom ? ' data-custom-avatar="true"' : ''
+  }>`;
+}
+
+function bottomNav(active) {
+  return `<nav class="bottom-nav" aria-label="主要导航">
+    ${NAV_ITEMS.map(
+      (item) => `<button class="nav-item" type="button" data-action="open-tab" data-route="${item.route}"${
+        active === item.route ? ' aria-current="page"' : ''
+      }>${icon(item.icon)}<span>${item.label}</span></button>`,
+    ).join('')}
+  </nav>`;
+}
+
+function pageTop() {
+  return `<div class="page-top-row">
+    <button class="icon-btn" type="button" data-action="go-back" aria-label="返回首页">${icon('arrow-left')}</button>
+    <span class="page-mark" aria-hidden="true">${icon('sprout')}</span>
+  </div>`;
+}
+
+function durationMarkup(seconds) {
+  const { totalMinutes, hours, minutes } = durationParts(seconds);
+  if (totalMinutes <= 0) {
+    return '<span class="stat-num">0</span><span class="stat-unit">分钟</span>';
+  }
+  let html = '';
+  if (hours > 0) html += `<span class="stat-num">${hours}</span><span class="stat-unit">小时</span>`;
+  if (minutes > 0) html += `<span class="stat-num">${minutes}</span><span class="stat-unit">分钟</span>`;
+  return html;
+}
+
+/* ------------------------------------------------------------------ */
+/* Home, focus and completion                                          */
+/* ------------------------------------------------------------------ */
+
+function homePage(now = new Date()) {
+  const active = store.active;
+  const hasActive = Boolean(active);
+  const isRunning = active?.status === 'running';
+  const duration = store.settings.durationMinutes;
+
+  let chip;
+  let action = 'start-session';
+  let label = '开始';
+  let aria = `开始 ${formatMinutes(duration)} 专注`;
+  let extra = '';
+
+  if (hasActive) {
+    chip = `<div class="time-chip is-static">
+      ${icon(isRunning ? 'clock' : 'pause')}
+      <span>${isRunning ? '进行中' : '已暂停'} · ${formatClock(remainingMs(active, Date.now()))}</span>
+    </div>`;
+    action = 'resume-paused';
+    label = '继续';
+    aria = '继续专注';
+    extra = `<button class="quiet-link" type="button" data-action="abandon-paused">${icon('close')} 放弃这一轮</button>`;
+  } else {
+    chip = `<button class="time-chip" type="button" data-action="open-time-picker" aria-label="选择专注时长，当前 ${formatMinutes(duration)}">
+      ${icon('clock')}
+      <span>${formatMinutes(duration)}</span>
+      ${icon('chevron-down', 'icon-xs')}
+    </button>`;
+  }
+
+  return `<main class="screen home-screen">
+    <header class="home-top">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">${icon('leaf')}</span>
+        <span class="brand-name">${APP_NAME}</span>
+      </div>
+      <span class="home-date">${formatHomeDate(now)}</span>
+    </header>
+    <section class="home-main" aria-label="开始专注">
+      <p class="home-greeting">${greetingFor(now)}，今天也慢慢来。</p>
+      <div class="start-circle${hasActive ? ' is-paused' : ''}">
+        ${chip}
+        <button class="start-go" type="button" data-action="${action}" aria-label="${escapeHtml(aria)}">
+          <span class="start-word">${label}</span>
+        </button>
+        ${SPRIG_SVG}
+      </div>
+      ${extra}
+    </section>
+    ${bottomNav(null)}
+  </main>`;
+}
+
+function focusPage() {
+  if (celebration) return completionPage();
+  const active = store.active;
+  if (!active) return '';
+
+  const running = active.status === 'running';
+  const now = Date.now();
+  const remaining = remainingMs(active, now);
+  const ratio = progress(active, now);
+  const timeText = formatClock(remaining);
+  const hasDialogue = Boolean(active.dialogue && active.dialogue.text);
+  const bubble = hasDialogue
+    ? `<div class="speech-bubble" id="speech-bubble" role="status" aria-live="polite">${escapeHtml(active.dialogue.text)}</div>`
+    : `<div class="speech-bubble is-empty" id="speech-bubble" role="status" aria-live="polite"><span class="speech-hint">轻点小头像，听我说句话</span></div>`;
+
+  return `<main class="screen focus-screen" data-status="${active.status}">
+    <header class="focus-top">
+      <button class="icon-btn" type="button" data-action="focus-back" aria-label="${running ? '暂停并返回首页' : '返回首页'}">${icon('arrow-left')}</button>
+      <div class="focus-status ${running ? 'is-running' : 'is-paused'}">
+        <span class="status-dot" aria-hidden="true"></span>${running ? '专注中' : '已暂停'}
+      </div>
+      <span class="focus-top-spacer" aria-hidden="true"></span>
+    </header>
+    <div class="focus-main">
+      <div class="timer-ring-wrap${running ? '' : ' is-paused'}">
+        <svg class="timer-ring" viewBox="0 0 320 320" aria-hidden="true">
+          <circle class="ring-track" cx="160" cy="160" r="${RING_RADIUS}"></circle>
+          <circle class="ring-progress" id="ring-progress" cx="160" cy="160" r="${RING_RADIUS}"
+            transform="rotate(-90 160 160)"
+            style="stroke-dasharray:${RING_CIRCUMFERENCE.toFixed(2)};stroke-dashoffset:${(RING_CIRCUMFERENCE * (1 - ratio)).toFixed(2)}"></circle>
+          <g id="ring-marker" class="ring-marker" transform="rotate(${(ratio * 360).toFixed(2)} 160 160)">
+            <circle class="ring-dot" cx="160" cy="${160 - RING_RADIUS}" r="8"></circle>
+          </g>
+        </svg>
+        <div class="timer-core">
+          <div class="timer-time${timeText.length > 5 ? ' is-long' : ''}" id="timer-time" role="timer" aria-live="off">${timeText}</div>
+          <div class="timer-actions">
+            <div class="control-item">
+              <button class="round-control" type="button" data-action="toggle-pause" aria-label="${running ? '暂停专注' : '继续专注'}">
+                ${icon(running ? 'pause' : 'play')}
+              </button>
+              <span class="control-label">${running ? '暂停' : '继续'}</span>
+            </div>
+            <div class="control-item">
+              <button class="round-control round-stop" type="button" data-action="stop-session" aria-label="结束本次专注">
+                ${icon('stop')}
+              </button>
+              <span class="control-label">结束</span>
+            </div>
+          </div>
+        </div>
+      </div>
+      <section class="companion" aria-label="陪伴">
+        <button class="avatar-btn" type="button" data-action="companion-click" aria-label="点小头像，听我说句话">
+          <span class="avatar-frame">${avatarImg(store.settings.avatarUrl)}</span>
+        </button>
+        ${bubble}
+      </section>
+    </div>
+  </main>`;
+}
+
+function completionPage() {
+  const item = celebration;
+  const line = item.line?.text || '';
+  const petals = [1, 2, 3, 4, 5, 6, 7]
+    .map((index) => `<span class="petal petal-${index}" aria-hidden="true"></span>`)
+    .join('');
+  return `<main class="screen complete-screen">
+    <header class="focus-top">
+      <span class="focus-top-spacer" aria-hidden="true"></span>
+      <div class="focus-status is-complete"><span class="status-dot" aria-hidden="true"></span>本轮完成</div>
+      <span class="focus-top-spacer" aria-hidden="true"></span>
+    </header>
+    <div class="complete-main">
+      <div class="complete-badge" aria-hidden="true">
+        ${petals}
+        <span class="complete-badge-inner">${icon('check')}</span>
+      </div>
+      <p class="complete-overline">这一轮，收工啦</p>
+      <h1 class="complete-title">专注完成</h1>
+      <p class="complete-summary">刚刚好，认真了 <strong>${formatMinutes(item.durationSeconds / 60)}</strong>。</p>
+      ${
+        line
+          ? `<section class="complete-companion" aria-label="小头像和台词">
+              <div class="avatar-static"><span class="avatar-frame">${avatarImg(store.settings.avatarUrl)}</span></div>
+              <div class="speech-bubble complete-bubble" role="status">${escapeHtml(line)}</div>
+            </section>`
+          : ''
+      }
+      <div class="complete-actions">
+        <button class="btn btn-primary" type="button" data-action="complete-home">回到主页</button>
+        <button class="btn btn-secondary" type="button" data-action="complete-again">再来一轮</button>
+      </div>
+      <p class="complete-foot">已记入专注记录和统计</p>
+    </div>
+  </main>`;
+}
+
+/* ------------------------------------------------------------------ */
+/* Forest placeholder, stats, settings, line library                   */
+/* ------------------------------------------------------------------ */
+
+function emptyForestSvg() {
+  const cols = 4;
+  const rows = 4;
+  const w = 62;
+  const h = 31;
+  const ox = 160;
+  const oy = 32;
+  const tiles = [];
+  for (let sum = 0; sum <= cols + rows - 2; sum += 1) {
+    for (let i = Math.max(0, sum - (rows - 1)); i <= Math.min(cols - 1, sum); i += 1) {
+      const j = sum - i;
+      const cx = ox + ((i - j) * w) / 2;
+      const cy = oy + ((i + j) * h) / 2;
+      const points = [
+        `${cx},${(cy - h / 2).toFixed(1)}`,
+        `${(cx + w / 2).toFixed(1)},${cy.toFixed(1)}`,
+        `${cx},${(cy + h / 2).toFixed(1)}`,
+        `${(cx - w / 2).toFixed(1)},${cy.toFixed(1)}`,
+      ].join(' ');
+      const fill = (i + j) % 2 === 0 ? '#F7EDDE' : '#F0E3CF';
+      tiles.push(`<polygon points="${points}" fill="${fill}" stroke="#E3D2BA" stroke-width="1.2"/>`);
+    }
+  }
+  const sproutX = ox + (1 - 2) * (w / 2);
+  const sproutY = oy + 3 * (h / 2) - 2;
+  return `<svg class="forest-svg" viewBox="0 0 320 156" aria-hidden="true">
+    ${tiles.join('')}
+    <ellipse cx="${sproutX}" cy="${sproutY + 1}" rx="17" ry="6" fill="#C9AD8D" opacity="0.28"/>
+    <g transform="translate(${sproutX} ${sproutY})">
+      <path d="M0 0c-1-8-1-15 1-23" fill="none" stroke="#4F6A4D" stroke-width="3" stroke-linecap="round"/>
+      <path d="M1-15c-10-1-15-6-16-14 9 0 15 4 16 14Z" fill="#708B65"/>
+      <path d="M1-20c1-10 7-15 17-16-1 9-7 15-17 16Z" fill="#557450"/>
+    </g>
+  </svg>`;
+}
+
+function forestPage(now = new Date()) {
+  const monthCount = computeStats(store.sessions, now.getTime()).month.count;
+  return `<main class="screen page-screen forest-screen">
+    ${pageTop()}
+    <h1 class="page-title">森林</h1>
+    <p class="page-lead">以后，每个月都会有一片自己的小森林。</p>
+    <section class="forest-card">
+      <div class="forest-art">${emptyForestSvg()}</div>
+      <div class="forest-copy">
+        <span class="pill-note">${icon('sprout')} 小森林还在发芽</span>
+        <h2>先攒着，等你来种</h2>
+        <p>等你的树苗贴图画好，我们就把它们种进来。这个月完成的 <strong>${monthCount}</strong> 次专注，已经替你收好啦。</p>
+        <button class="btn btn-secondary btn-small" type="button" data-action="go-home">去专注一会儿</button>
+      </div>
+    </section>
+    <p class="section-note">${icon('info')} 森林会在后续版本里补上，先把专注和陪伴用顺手。</p>
+    ${bottomNav('forest')}
+  </main>`;
+}
+
+function statCard(label, tone, stat, foot) {
+  return `<article class="stat-card ${tone}">
+    <div class="stat-head">
+      <span class="stat-label">${label}</span>
+      <span class="stat-chip">${stat.count} 个番茄</span>
+    </div>
+    <div class="stat-value">${durationMarkup(stat.seconds)}</div>
+    <div class="stat-foot">${foot}</div>
+  </article>`;
+}
+
+function statsPage(now = new Date()) {
+  const stats = computeStats(store.sessions, now.getTime());
+  const totalFoot = stats.total.days > 0 ? `${stats.total.days} 天有专注记录` : '第一段专注在等你';
+  return `<main class="screen page-screen stats-screen">
+    ${pageTop()}
+    <h1 class="page-title">统计</h1>
+    <p class="page-lead">每一次专注，都算数。</p>
+    <section class="stat-list" aria-label="专注统计">
+      ${statCard('本周', 'tone-week', stats.week, formatWeekRange(now))}
+      ${statCard('本月', 'tone-month', stats.month, formatMonthLabel(now))}
+      ${statCard('累计', 'tone-total', stats.total, totalFoot)}
+    </section>
+    <p class="section-note">${icon('info')} 以完成的时刻归档，中途放弃不计入；一周从周一开始算。</p>
+    ${bottomNav('stats')}
+  </main>`;
+}
+
+function toggleRow(key, name, desc) {
+  const checked = Boolean(store.settings[key]);
+  return `<div class="setting-row">
+    <div class="setting-copy">
+      <div class="setting-name">${name}</div>
+      <div class="setting-desc">${desc}</div>
+    </div>
+    <button class="switch${checked ? ' is-on' : ''}" type="button" role="switch" aria-checked="${checked}" aria-label="${name}" data-action="toggle-setting" data-key="${key}">
+      <span class="switch-knob"></span>
+    </button>
+  </div>`;
+}
+
+function actionRow(action, iconName, title, desc, meta = '') {
+  return `<button class="action-row" type="button" data-action="${action}">
+    <span class="row-icon">${icon(iconName)}</span>
+    <span class="setting-copy">
+      <span class="setting-name">${title}</span>
+      <span class="setting-desc">${desc}</span>
+    </span>
+    ${meta ? `<span class="row-meta">${meta}</span>` : ''}
+    ${icon('chevron-right', 'row-chevron')}
+  </button>`;
+}
+
+function installCardMarkup() {
+  const standalone =
+    window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone === true;
+  if (standalone) {
+    return `<div class="install-note">${icon('check')} 已经作为应用运行，可以离线使用。</div>`;
+  }
+  if (deferredInstallPrompt) {
+    return `<button class="btn btn-secondary btn-wide" type="button" data-action="install-app">${icon('download')} 安装到桌面</button>
+      <p class="install-hint">安装后会像普通 App 一样出现在桌面。</p>`;
+  }
+  return `<p class="install-hint">想装到桌面：点 Chrome 右上角菜单，选「安装应用」或「添加到主屏幕」。</p>`;
+}
+
+function settingsPage() {
+  const avatarUrl = store.settings.avatarUrl;
+  const lineCount = store.lines.length;
+  return `<main class="screen page-screen settings-screen">
+    ${pageTop()}
+    <h1 class="page-title">设置</h1>
+    <p class="page-lead">按你喜欢的方式，慢慢来。</p>
+
+    <h2 class="section-label">专注</h2>
+    <section class="card">
+      ${toggleRow('wakeLock', '屏幕常亮', '停留在专注页时，让屏幕保持亮着。')}
+      ${toggleRow('sound', '完成提示音', '倒计时结束时，轻轻响一声。')}
+      ${toggleRow('vibrate', '完成震动', '倒计时结束时，让手机震一下。')}
+    </section>
+    <p class="section-note">${icon('info')} 屏幕常亮只在专注页开着时有效；锁屏或切走后会失效。</p>
+
+    <h2 class="section-label">陪伴</h2>
+    <section class="card">
+      <div class="avatar-setting">
+        <div class="avatar-setting-top">
+          <span class="avatar-preview"><span class="avatar-frame">${avatarImg(avatarUrl, '头像预览')}</span></span>
+          <div class="setting-copy">
+            <div class="setting-name">小头像</div>
+            <div class="setting-desc">粘贴图床的图片直链，建议用 https。</div>
+          </div>
+        </div>
+        <form class="avatar-form" data-form="avatar" novalidate>
+          <label class="sr-only" for="avatar-url">头像图片链接</label>
+          <input id="avatar-url" name="avatarUrl" class="text-input" type="url" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="https://…" value="${escapeHtml(avatarUrl)}" maxlength="2048">
+          <button class="btn btn-small btn-dark" type="submit">保存</button>
+        </form>
+        <p class="field-error" data-avatar-error hidden></p>
+        ${avatarUrl ? `<button class="quiet-link quiet-small" type="button" data-action="reset-avatar">恢复默认头像</button>` : ''}
+      </div>
+      ${actionRow('open-lines', 'quote', '台词库', '开始、专注过程中、完成时说的话，都在这里改。', `${lineCount} 句`)}
+      <div class="setting-row">
+        <div class="setting-copy">
+          <div class="setting-name">台词防重复</div>
+          <div class="setting-desc">同一个场景里，最近说过的这几句先不抽。</div>
+        </div>
+        <label class="repeat-control">最近
+          <input type="number" min="${MIN_AVOID_REPEAT}" max="${MAX_AVOID_REPEAT}" step="1" inputmode="numeric" value="${store.settings.avoidRepeat}" data-setting="avoidRepeat" aria-label="防重复句数">
+          句
+        </label>
+      </div>
+    </section>
+
+    <h2 class="section-label">数据</h2>
+    <section class="card">
+      ${actionRow('export-backup', 'download', '导出备份', '保存成 JSON 文件，自己留一份底。')}
+      ${actionRow('import-merge', 'upload', '合并导入', '追加记录和台词，不重复添加；本机设置不变。')}
+      ${actionRow('import-overwrite', 'upload', '覆盖导入', '用备份完整替换本机数据，会先让你确认。')}
+    </section>
+    <p class="section-note">${icon('info')} 备份里有设置、台词和已完成的记录；正在进行或暂停中的那一轮不会写进去。</p>
+
+    <h2 class="section-label">安装</h2>
+    <section class="card install-card">
+      ${installCardMarkup()}
+    </section>
+
+    <footer class="settings-footer">
+      <span>${APP_NAME} v${APP_VERSION}</span>
+      <span>数据只保存在这台设备上</span>
+    </footer>
+    ${bottomNav('settings')}
+  </main>`;
+}
+
+function lineItem(line) {
+  const safeId = escapeHtml(line.id);
+  return `<article class="line-item">
+    <p class="line-text">${escapeHtml(line.text)}</p>
+    <div class="line-actions">
+      <button class="mini-icon-btn" type="button" data-action="edit-line" data-id="${safeId}" aria-label="编辑这句台词">${icon('edit')}</button>
+      <button class="mini-icon-btn is-danger" type="button" data-action="delete-line" data-id="${safeId}" aria-label="删除这句台词">${icon('trash')}</button>
+    </div>
+  </article>`;
+}
+
+function linesPage() {
+  const scene = SCENES.find((item) => item.id === linesScene) || SCENES[0];
+  const lines = store.lines.filter((line) => line.scene === scene.id);
+  return `<main class="screen page-screen lines-screen">
+    <div class="page-top-row">
+      <button class="icon-btn" type="button" data-action="lines-back" aria-label="返回设置">${icon('arrow-left')}</button>
+      <span class="page-mark" aria-hidden="true">${icon('quote')}</span>
+    </div>
+    <h1 class="page-title">台词库</h1>
+    <p class="page-lead">${scene.hint}。合心意就留着，不合心意就换掉。</p>
+    <div class="segmented" role="tablist" aria-label="台词场景">
+      ${SCENES.map(
+        (item) => `<button class="seg-btn${item.id === scene.id ? ' is-active' : ''}" type="button" role="tab" aria-selected="${item.id === scene.id}" data-action="select-lines-scene" data-scene="${item.id}">${item.name}</button>`,
+      ).join('')}
+    </div>
+    <div class="lines-toolbar">
+      <span class="lines-count">${scene.name} · 共 ${lines.length} 句</span>
+      <button class="btn btn-primary btn-small" type="button" data-action="add-line">${icon('plus')} 添加一句</button>
+    </div>
+    <div id="lines-panel" role="tabpanel" aria-label="${scene.name}台词">
+      ${
+        lines.length
+          ? `<div class="line-list">${lines.map(lineItem).join('')}</div>`
+          : `<div class="empty-lines">
+              <span class="empty-icon" aria-hidden="true">${icon('quote')}</span>
+              <h2>这个场景还没有台词</h2>
+              <p>点「添加一句」，下次就会随机抽到它。</p>
+            </div>`
+      }
+    </div>
+    <p class="section-note">${icon('info')} 最近不重复的句数，可以在「设置」里调整。</p>
+  </main>`;
+}
+
+/* ------------------------------------------------------------------ */
+/* Dialogs and toasts                                                  */
+/* ------------------------------------------------------------------ */
+
+function showToast(message) {
+  const region = document.getElementById('toast-region');
+  if (!region) return;
+  const toast = document.createElement('div');
+  toast.className = 'toast';
+  toast.textContent = message;
+  region.replaceChildren(toast);
+  window.setTimeout(() => toast.remove(), 3400);
+}
+
+function mountDialog(dialog) {
+  document.body.appendChild(dialog);
+  dialog.showModal();
+}
+
+function closeDialog(dialog) {
+  if (dialog.open) dialog.close();
+  dialog.remove();
+}
+
+function confirmDialog({ title, messageHtml = '', confirmText = '确定', cancelText = '取消', danger = false }) {
+  return new Promise((resolve) => {
+    const titleId = uid('dialog-title');
+    const descId = uid('dialog-desc');
+    const dialog = document.createElement('dialog');
+    dialog.className = 'modal-dialog';
+    dialog.setAttribute('aria-labelledby', titleId);
+    dialog.setAttribute('aria-describedby', descId);
+    dialog.innerHTML = `<div class="modal-card">
+      <h2 class="modal-title" id="${titleId}">${escapeHtml(title)}</h2>
+      <div class="modal-message" id="${descId}">${messageHtml}</div>
+      <div class="modal-actions">
+        <button class="btn btn-quiet" type="button" data-dialog-cancel>${escapeHtml(cancelText)}</button>
+        <button class="btn ${danger ? 'btn-danger' : 'btn-primary'}" type="button" data-dialog-confirm>${escapeHtml(confirmText)}</button>
+      </div>
+    </div>`;
+    let settled = false;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      closeDialog(dialog);
+      resolve(value);
+    };
+    dialog.addEventListener('cancel', (event) => {
+      event.preventDefault();
+      finish(false);
+    });
+    dialog.addEventListener('click', (event) => {
+      if (event.target === dialog) finish(false);
+    });
+    const cancelButton = dialog.querySelector('[data-dialog-cancel]');
+    const okButton = dialog.querySelector('[data-dialog-confirm]');
+    cancelButton.addEventListener('click', () => finish(false));
+    okButton.addEventListener('click', () => finish(true));
+    mountDialog(dialog);
+    (danger ? cancelButton : okButton).focus();
+  });
+}
+
+function alertDialog({ title, messageHtml = '', buttonText = '知道了' }) {
+  return new Promise((resolve) => {
+    const titleId = uid('dialog-title');
+    const descId = uid('dialog-desc');
+    const dialog = document.createElement('dialog');
+    dialog.className = 'modal-dialog';
+    dialog.setAttribute('aria-labelledby', titleId);
+    dialog.setAttribute('aria-describedby', descId);
+    dialog.innerHTML = `<div class="modal-card">
+      <h2 class="modal-title" id="${titleId}">${escapeHtml(title)}</h2>
+      <div class="modal-message" id="${descId}">${messageHtml}</div>
+      <div class="modal-actions">
+        <button class="btn btn-primary btn-wide" type="button" data-dialog-ok>${escapeHtml(buttonText)}</button>
+      </div>
+    </div>`;
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      closeDialog(dialog);
+      resolve();
+    };
+    dialog.addEventListener('cancel', (event) => {
+      event.preventDefault();
+      finish();
+    });
+    dialog.addEventListener('click', (event) => {
+      if (event.target === dialog) finish();
+    });
+    const button = dialog.querySelector('[data-dialog-ok]');
+    button.addEventListener('click', finish);
+    mountDialog(dialog);
+    button.focus();
+  });
+}
+
+function openTimePicker() {
+  if (store.active) return;
+  const current = store.settings.durationMinutes;
+  const titleId = uid('sheet-title');
+  const dialog = document.createElement('dialog');
+  dialog.className = 'sheet-dialog';
+  dialog.setAttribute('aria-labelledby', titleId);
+  dialog.innerHTML = `<div class="sheet">
+    <div class="sheet-handle" aria-hidden="true"></div>
+    <div class="sheet-head">
+      <div>
+        <h2 class="sheet-title" id="${titleId}">专注多久？</h2>
+        <p class="sheet-sub">选一个合适的长度，不用勉强。</p>
+      </div>
+      <button class="icon-btn sheet-close" type="button" aria-label="关闭选时长" data-sheet-close>${icon('close')}</button>
+    </div>
+    <div class="preset-grid">
+      ${PRESETS.map(
+        (preset) => `<button class="preset-card${current === preset.minutes ? ' is-selected' : ''}" type="button" data-preset-minutes="${preset.minutes}" aria-pressed="${current === preset.minutes}">
+          <span class="preset-main"><strong>${preset.num}</strong><span>${preset.unit}</span></span>
+          <span class="preset-tag">${preset.tag}</span>
+        </button>`,
+      ).join('')}
+    </div>
+    <form class="custom-form" id="custom-time-form" novalidate>
+      <label class="custom-label" for="custom-minutes">或者，自己定一个</label>
+      <div class="custom-row">
+        <div class="custom-field">
+          <input class="text-input custom-input" id="custom-minutes" type="number" inputmode="numeric" min="${MIN_DURATION_MINUTES}" max="${MAX_DURATION_MINUTES}" step="1" value="${current}" autocomplete="off">
+          <span class="custom-unit">分钟</span>
+        </div>
+        <button class="btn btn-dark btn-small" type="submit">用这个时长</button>
+      </div>
+      <p class="field-error" id="custom-time-error" hidden></p>
+    </form>
+    <p class="sheet-hint">最短 ${MIN_DURATION_MINUTES} 分钟，最长 ${MAX_DURATION_MINUTES} 分钟。选好后，点主界面的「开始」。</p>
+  </div>`;
+  const close = () => closeDialog(dialog);
+  const choose = (minutes) => {
+    store.settings.durationMinutes = minutes;
+    persist();
+    close();
+    render({ preserveScroll: true });
+  };
+  dialog.querySelectorAll('[data-preset-minutes]').forEach((button) => {
+    button.addEventListener('click', () => choose(Number(button.dataset.presetMinutes)));
+  });
+  const form = dialog.querySelector('#custom-time-form');
+  const input = dialog.querySelector('#custom-minutes');
+  const error = dialog.querySelector('#custom-time-error');
+  form.addEventListener('submit', (event) => {
+    event.preventDefault();
+    const raw = input.value.trim();
+    const minutes = Number(raw);
+    if (!raw || !Number.isInteger(minutes) || minutes < MIN_DURATION_MINUTES || minutes > MAX_DURATION_MINUTES) {
+      error.textContent = `请输入 ${MIN_DURATION_MINUTES}–${MAX_DURATION_MINUTES} 之间的整数分钟数。`;
+      error.hidden = false;
+      input.setAttribute('aria-invalid', 'true');
+      input.focus();
+      return;
+    }
+    choose(minutes);
+  });
+  input.addEventListener('input', () => {
+    error.hidden = true;
+    input.removeAttribute('aria-invalid');
+  });
+  dialog.querySelector('[data-sheet-close]').addEventListener('click', close);
+  dialog.addEventListener('cancel', (event) => {
+    event.preventDefault();
+    close();
+  });
+  dialog.addEventListener('click', (event) => {
+    if (event.target === dialog) close();
+  });
+  mountDialog(dialog);
+}
+
+function openLineDialog(scene, existing = null) {
+  const editing = Boolean(existing);
+  const titleId = uid('dialog-title');
+  const dialog = document.createElement('dialog');
+  dialog.className = 'modal-dialog line-dialog';
+  dialog.setAttribute('aria-labelledby', titleId);
+  dialog.innerHTML = `<div class="modal-card">
+    <h2 class="modal-title" id="${titleId}">${editing ? '编辑这句台词' : '添加一句台词'}</h2>
+    <p class="modal-sub">场景：${escapeHtml(SCENE_NAMES[scene])}</p>
+    <form class="line-form" novalidate>
+      <label class="sr-only" for="line-text">台词内容</label>
+      <textarea class="line-textarea" id="line-text" rows="4" maxlength="${LINE_MAX_LENGTH}" placeholder="写一句想听它说的话…">${escapeHtml(existing?.text || '')}</textarea>
+      <div class="line-form-foot">
+        <span class="char-count" data-char-count></span>
+        <p class="field-error" data-line-error hidden></p>
+      </div>
+      <div class="modal-actions">
+        <button class="btn btn-quiet" type="button" data-line-cancel>再想想</button>
+        <button class="btn btn-primary" type="submit">${editing ? '保存修改' : '加进台词库'}</button>
+      </div>
+    </form>
+  </div>`;
+  const close = () => closeDialog(dialog);
+  const textarea = dialog.querySelector('.line-textarea');
+  const counter = dialog.querySelector('[data-char-count]');
+  const error = dialog.querySelector('[data-line-error]');
+  const updateCount = () => {
+    counter.textContent = `${textarea.value.length} / ${LINE_MAX_LENGTH}`;
+  };
+  textarea.addEventListener('input', () => {
+    updateCount();
+    error.hidden = true;
+    textarea.removeAttribute('aria-invalid');
+  });
+  dialog.querySelector('[data-line-cancel]').addEventListener('click', close);
+  dialog.querySelector('.line-form').addEventListener('submit', (event) => {
+    event.preventDefault();
+    const text = textarea.value.trim();
+    if (!text) {
+      error.textContent = '台词不能是空的。';
+      error.hidden = false;
+      textarea.setAttribute('aria-invalid', 'true');
+      textarea.focus();
+      return;
+    }
+    if (text.length > LINE_MAX_LENGTH) {
+      error.textContent = `最多写 ${LINE_MAX_LENGTH} 个字。`;
+      error.hidden = false;
+      textarea.setAttribute('aria-invalid', 'true');
+      textarea.focus();
+      return;
+    }
+    const duplicate = store.lines.some(
+      (line) => line.scene === scene && line.text === text && line.id !== existing?.id,
+    );
+    if (duplicate) {
+      error.textContent = '这个场景里已经有同一句啦，换一句试试。';
+      error.hidden = false;
+      textarea.setAttribute('aria-invalid', 'true');
+      textarea.focus();
+      return;
+    }
+    if (editing) {
+      const target = store.lines.find((line) => line.id === existing.id);
+      if (!target) {
+        close();
+        return;
+      }
+      target.text = text;
+    } else {
+      store.lines.push({ id: uid('line'), scene, text });
+    }
+    persist();
+    close();
+    render({ preserveScroll: true });
+    showToast(editing ? '台词已更新' : '已经加进台词库啦');
+  });
+  dialog.addEventListener('cancel', (event) => {
+    event.preventDefault();
+    close();
+  });
+  dialog.addEventListener('click', (event) => {
+    if (event.target === dialog) close();
+  });
+  mountDialog(dialog);
+  updateCount();
+  textarea.focus();
+  textarea.setSelectionRange(textarea.value.length, textarea.value.length);
+}
+
+/* ------------------------------------------------------------------ */
+/* Persistence, backup and settings actions                           */
+/* ------------------------------------------------------------------ */
+
+function persist() {
+  const ok = saveStore(store);
+  if (!ok) showToast('保存失败：浏览器的存储空间可能满了');
+  return ok;
+}
+
+function drawForScene(scene) {
+  const { line, recentIds } = drawLine(
+    store.lines,
+    scene,
+    store.history[scene] || [],
+    store.settings.avoidRepeat,
+    Math.random,
+  );
+  store.history[scene] = recentIds;
+  return line;
+}
+
+function requestPersistentStorage() {
+  if (storagePersistRequested) return;
+  storagePersistRequested = true;
+  try {
+    if (navigator.storage && typeof navigator.storage.persist === 'function') {
+      navigator.storage.persist().catch(() => {});
+    }
+  } catch {
+    // Best effort only.
+  }
+}
+
+function exportBackup() {
+  const backup = buildBackup(store, Date.now());
+  const text = JSON.stringify(backup, null, 2);
+  const blob = new Blob([text], { type: 'application/json;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const now = new Date();
+  const pad = (value) => String(value).padStart(2, '0');
+  const filename = `番茄小窝-备份-${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}.json`;
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  link.style.display = 'none';
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+  showToast('备份文件已生成，留意浏览器的下载提示');
+}
+
+function pickBackupFile(mode) {
+  const input = document.createElement('input');
+  input.type = 'file';
+  input.accept = '.json,application/json';
+  input.hidden = true;
+  document.body.appendChild(input);
+  const cleanup = () => input.remove();
+
+  input.addEventListener('change', async () => {
+    const file = input.files && input.files[0];
+    cleanup();
+    if (!file) return;
+    if (file.size > 8 * 1024 * 1024) {
+      await alertDialog({
+        title: '文件太大啦',
+        messageHtml: '<p>备份文件一般不会这么大，先检查一下是不是选错了文件。</p>',
+      });
+      return;
+    }
+    let raw;
+    try {
+      raw = JSON.parse(await file.text());
+    } catch {
+      await alertDialog({
+        title: '读不了这个文件',
+        messageHtml: '<p>它不是有效的 JSON 备份，换一个导出的备份文件试试。</p>',
+      });
+      return;
+    }
+    const normalized = normalizeBackup(raw);
+    if (!normalized.ok) {
+      await alertDialog({
+        title: '这份备份用不了',
+        messageHtml: `<p>${escapeHtml(normalized.error)}</p>`,
+      });
+      return;
+    }
+    const summary = summarizeImport(normalized.data);
+    const exported = summary.exportedAt ? formatLocalDateTime(summary.exportedAt) : '未知时间';
+    const counts = `<p class="modal-lead">共 <strong>${summary.sessions}</strong> 条专注记录、<strong>${summary.lines}</strong> 句台词。</p>
+      <p class="modal-subtle">备份导出于：${escapeHtml(exported)}</p>`;
+
+    if (mode === 'merge') {
+      const ok = await confirmDialog({
+        title: '合并这份备份？',
+        messageHtml: `${counts}
+          <p>合并只追加本机没有的内容，不会改动本机设置，也不会删掉现有东西。</p>`,
+        confirmText: '合并导入',
+        cancelText: '先不导入',
+      });
+      if (!ok) return;
+      const merged = mergeImport(store, normalized.data);
+      store = merged.store;
+      persist();
+      render({ preserveScroll: true });
+      const added = [];
+      if (merged.addedSessions) added.push(`${merged.addedSessions} 条记录`);
+      if (merged.addedLines) added.push(`${merged.addedLines} 句台词`);
+      showToast(added.length ? `合并完成：新增了 ${added.join('、')}` : '没有发现需要新增的内容');
+      return;
+    }
+
+    const extra = store.active
+      ? '目前暂停或进行中的这一轮专注也会被清除。'
+      : '';
+    const ok = await confirmDialog({
+      title: '覆盖本机数据？',
+      messageHtml: `${counts}
+        <p>本机现在的专注记录、台词和设置会被<strong>全部替换</strong>，无法撤销。${extra}</p>`,
+      confirmText: '确认覆盖',
+      cancelText: '先不覆盖',
+      danger: true,
+    });
+    if (!ok) return;
+    const overwritten = overwriteImport(store, normalized.data);
+    store = overwritten.store;
+    celebration = null;
+    persist();
+    render({ preserveScroll: true });
+    showToast('已经用备份覆盖本机数据');
+  });
+  input.addEventListener('cancel', cleanup);
+  input.click();
+}
+
+function toggleSetting(button) {
+  const key = button.dataset.key;
+  if (!['wakeLock', 'sound', 'vibrate'].includes(key)) return;
+  store.settings[key] = !store.settings[key];
+  button.classList.toggle('is-on', store.settings[key]);
+  button.setAttribute('aria-checked', String(store.settings[key]));
+  persist();
+  if (key === 'wakeLock') syncWakeLock();
+}
+
+function saveAvatarForm(form) {
+  const input = form.querySelector('#avatar-url');
+  const error = form.closest('.avatar-setting')?.querySelector('[data-avatar-error]');
+  const value = input.value.trim();
+  if (value && !isValidImageUrl(value)) {
+    if (error) {
+      error.textContent = '链接要以 https:// 或 http:// 开头，直接粘贴图片地址就行。';
+      error.hidden = false;
+    }
+    input.setAttribute('aria-invalid', 'true');
+    input.focus();
+    return;
+  }
+  store.settings.avatarUrl = value;
+  persist();
+  render({ preserveScroll: true });
+  showToast(value ? '头像链接已保存' : '已恢复默认头像');
+}
+
+function resetAvatar() {
+  store.settings.avatarUrl = '';
+  persist();
+  render({ preserveScroll: true });
+  showToast('已恢复默认头像');
+}
+
+async function installApp() {
+  if (!deferredInstallPrompt) return;
+  const promptEvent = deferredInstallPrompt;
+  deferredInstallPrompt = null;
+  promptEvent.prompt();
+  try {
+    const choice = await promptEvent.userChoice;
+    if (choice?.outcome === 'accepted') showToast('正在安装，稍等一下');
+    else showToast('好的，之后想装再到设置里点');
+  } catch {
+    // The browser may reject the prompt if it was already dismissed.
+  }
+  if (route === 'settings') render({ preserveScroll: true });
+}
+
+/* ------------------------------------------------------------------ */
+/* Audio, vibration and screen wake lock                              */
+/* ------------------------------------------------------------------ */
+
+function unlockAudio() {
+  const AudioCtor = window.AudioContext || window.webkitAudioContext;
+  if (!AudioCtor) return null;
+  if (!audioCtx) audioCtx = new AudioCtor();
+  if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
+  return audioCtx;
+}
+
+function playCompletionChime() {
+  const ctx = unlockAudio();
+  if (!ctx) return;
+  const play = () => {
+    if (ctx.state !== 'running') return;
+    const start = ctx.currentTime + 0.03;
+    const master = ctx.createGain();
+    master.gain.value = 0.7;
+    master.connect(ctx.destination);
+    const notes = [
+      { freq: 659.25, at: 0, amp: 0.16 },
+      { freq: 783.99, at: 0.18, amp: 0.15 },
+      { freq: 1046.5, at: 0.36, amp: 0.17 },
+    ];
+    for (const note of notes) {
+      [1, 2, 3].forEach((harmonic, index) => {
+        const oscillator = ctx.createOscillator();
+        const gain = ctx.createGain();
+        oscillator.type = 'sine';
+        oscillator.frequency.value = note.freq * harmonic;
+        const level = note.amp / (index === 0 ? 1 : index === 1 ? 4 : 8);
+        const at = start + note.at;
+        gain.gain.setValueAtTime(0.0001, at);
+        gain.gain.exponentialRampToValueAtTime(Math.max(0.0002, level), at + 0.018);
+        gain.gain.exponentialRampToValueAtTime(0.0001, at + 1.15 + index * 0.05);
+        oscillator.connect(gain);
+        gain.connect(master);
+        oscillator.start(at);
+        oscillator.stop(at + 1.32);
+      });
+    }
+    window.setTimeout(() => {
+      try {
+        master.disconnect();
+      } catch {
+        // Already disconnected.
+      }
+    }, 3200);
+  };
+  if (ctx.state === 'running') play();
+  else ctx.resume().then(play).catch(() => {});
+}
+
+function vibrateCompletion() {
+  try {
+    if (typeof navigator.vibrate === 'function') {
+      navigator.vibrate([170, 90, 170, 90, 320]);
+    }
+  } catch {
+    // Vibration is a progressive enhancement only.
+  }
+}
+
+function maybeAlertCompletion() {
+  if (!celebration || !celebration.needsAlert) return;
+  if (route !== 'focus' || document.visibilityState !== 'visible') return;
+  celebration.needsAlert = false;
+  if (store.settings.sound) playCompletionChime();
+  if (store.settings.vibrate) vibrateCompletion();
+}
+
+function shouldKeepScreenAwake() {
+  return Boolean(
+    store.settings.wakeLock &&
+      route === 'focus' &&
+      !celebration &&
+      store.active &&
+      document.visibilityState === 'visible' &&
+      (store.active.status === 'running' || store.active.status === 'paused'),
+  );
+}
+
+async function syncWakeLock() {
+  if (!shouldKeepScreenAwake()) {
+    if (wakeLock) {
+      const lock = wakeLock;
+      wakeLock = null;
+      try {
+        await lock.release();
+      } catch {
+        // The browser already released it.
+      }
+    }
+    return;
+  }
+  if (!('wakeLock' in navigator) || wakeLock || wakeLockPending) return;
+  wakeLockPending = true;
+  try {
+    const lock = await navigator.wakeLock.request('screen');
+    wakeLockPending = false;
+    if (shouldKeepScreenAwake()) {
+      wakeLock = lock;
+      lock.addEventListener(
+        'release',
+        () => {
+          if (wakeLock === lock) wakeLock = null;
+        },
+        { once: true },
+      );
+    } else {
+      try {
+        await lock.release();
+      } catch {
+        // Nothing to release.
+      }
+    }
+  } catch {
+    wakeLockPending = false;
+    // Unsupported, low battery, or the browser refused: the timer still works.
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Timer state and UI refreshes                                       */
+/* ------------------------------------------------------------------ */
+
+function updateDocumentTitle(now = Date.now()) {
+  let title = APP_NAME;
+  if (route === 'focus') {
+    if (celebration) title = `专注完成 · ${APP_NAME}`;
+    else if (store.active?.status === 'running') {
+      title = `${formatClock(remainingMs(store.active, now))} · 专注中`;
+    } else if (store.active?.status === 'paused') {
+      title = `已暂停 · ${APP_NAME}`;
+    }
+  }
+  if (title !== lastDocumentTitle) {
+    document.title = title;
+    lastDocumentTitle = title;
+  }
+}
+
+function updateFocusUI(now = Date.now()) {
+  if (!store.active || store.active.status !== 'running' || route !== 'focus' || celebration) return;
+  const timeEl = document.getElementById('timer-time');
+  const progressEl = document.getElementById('ring-progress');
+  const markerEl = document.getElementById('ring-marker');
+  if (!timeEl || !progressEl || !markerEl) return;
+
+  const remaining = remainingMs(store.active, now);
+  const ratio = progress(store.active, now);
+  const clock = formatClock(remaining);
+  if (timeEl.textContent !== clock) {
+    timeEl.textContent = clock;
+    timeEl.classList.toggle('is-long', clock.length > 5);
+  }
+  progressEl.style.strokeDashoffset = (RING_CIRCUMFERENCE * (1 - ratio)).toFixed(2);
+  markerEl.setAttribute('transform', `rotate(${(ratio * 360).toFixed(2)} 160 160)`);
+}
+
+/**
+ * Marks the running session as completed, records it exactly at its scheduled
+ * end time, and prepares the completion view. Caller persists/renders.
+ */
+function finishActiveAsComplete() {
+  const active = store.active;
+  if (!active) return false;
+  const record = completedSessionRecord(active);
+  if (!store.sessions.some((session) => session.id === record.id)) {
+    store.sessions.push(record);
+  }
+  store.sessions.sort((a, b) => a.completedAt - b.completedAt);
+  const line = drawForScene('complete');
+  celebration = {
+    sessionId: record.id,
+    durationSeconds: record.durationSeconds,
+    completedAt: record.completedAt,
+    line: line ? { scene: 'complete', text: line.text } : null,
+    needsAlert: true,
+  };
+  store.active = null;
+  return true;
+}
+
+function handleTick() {
+  const now = Date.now();
+  if (store.active?.status === 'running' && isDue(store.active, now)) {
+    if (finishActiveAsComplete()) {
+      persist();
+      if (route !== 'focus') {
+        if (route !== 'home') history.replaceState({ route: 'home' }, '', '#/home');
+        history.pushState({ route: 'focus' }, '', '#/focus');
+        route = 'focus';
+      }
+      render();
+      maybeAlertCompletion();
+      return;
+    }
+  }
+  if (route === 'focus' && store.active?.status === 'running') updateFocusUI(now);
+  updateDocumentTitle(now);
+}
+
+function startSession(minutes = store.settings.durationMinutes) {
+  if (store.active) return;
+  const safeMinutes =
+    Number.isFinite(Number(minutes)) && Number(minutes) > 0
+      ? Number(minutes)
+      : store.settings.durationMinutes;
+  unlockAudio();
+  requestPersistentStorage();
+  const line = drawForScene('start');
+  const now = Date.now();
+  store.active = createRunningSession({
+    id: uid('focus'),
+    minutes: safeMinutes,
+    now,
+    dialogue: line ? { scene: 'start', text: line.text } : null,
+  });
+  persist();
+  celebration = null;
+  if (route !== 'focus') history.pushState({ route: 'focus' }, '', '#/focus');
+  route = 'focus';
+  render();
+}
+
+function resumePausedFromHome() {
+  const active = store.active;
+  if (!active) {
+    render();
+    return;
+  }
+  if (active.status === 'paused') {
+    unlockAudio();
+    store.active = resumeSession(active, Date.now());
+    persist();
+  }
+  celebration = null;
+  if (route !== 'focus') history.pushState({ route: 'focus' }, '', '#/focus');
+  route = 'focus';
+  render();
+}
+
+function togglePause() {
+  const active = store.active;
+  if (!active) return;
+  const now = Date.now();
+  if (active.status === 'running' && isDue(active, now)) {
+    if (finishActiveAsComplete()) {
+      persist();
+      render();
+      maybeAlertCompletion();
+    }
+    return;
+  }
+  if (active.status === 'running') {
+    store.active = pauseSession(active, now);
+    persist();
+    render();
+  } else {
+    unlockAudio();
+    store.active = resumeSession(active, now);
+    persist();
+    render();
+  }
+}
+
+async function requestStop() {
+  const current = store.active;
+  if (!current) return;
+  const activeId = current.id;
+  const wasPaused = current.status === 'paused';
+  const ok = await confirmDialog({
+    title: wasPaused ? '放弃这一轮？' : '结束这次专注？',
+    messageHtml: '<p>这一轮不会计入统计，已经过去的时间也不会留着。</p>',
+    confirmText: '结束专注',
+    cancelText: '继续专注',
+    danger: true,
+  });
+  if (!ok) return;
+  // The timer might have finished while the dialog was open.
+  if (store.active?.id !== activeId) return;
+  store.active = null;
+  celebration = null;
+  persist();
+  if (route === 'focus') {
+    route = 'home';
+    render();
+    history.back();
+  } else {
+    render({ preserveScroll: true });
+  }
+}
+
+function startAgainAfterCompletion() {
+  if (!celebration) return;
+  const minutes = celebration.durationSeconds / 60;
+  celebration = null;
+  startSession(minutes);
+}
+
+function leaveAfterCompletion() {
+  celebration = null;
+  if (route === 'focus') {
+    route = 'home';
+    render();
+    history.back();
+  } else {
+    render();
+  }
+}
+
+function handleCompanionClick() {
+  if (!store.active || celebration) return;
+  const line = drawForScene('during');
+  if (!line) {
+    showToast('「专注过程中」还没有台词，去设置 → 台词库里添一句吧');
+    return;
+  }
+  store.active.dialogue = { scene: 'during', text: line.text };
+  persist();
+  const bubble = document.getElementById('speech-bubble');
+  if (!bubble) return;
+  bubble.classList.remove('is-empty');
+  bubble.textContent = line.text;
+  bubble.classList.remove('is-pop');
+  void bubble.offsetWidth;
+  bubble.classList.add('is-pop');
+}
+
+/* ------------------------------------------------------------------ */
+/* Navigation                                                          */
+/* ------------------------------------------------------------------ */
+
+function routeFromHash() {
+  const raw = location.hash.replace(/^#\/?/, '').replace(/\/+$/, '').split('?')[0];
+  return ROUTES.includes(raw) ? raw : 'home';
+}
+
+function navigatePrimary(nextRoute) {
+  if (!PRIMARY_TABS.includes(nextRoute) || route === nextRoute) return;
+  if (route === 'home') {
+    history.pushState({ route: nextRoute }, '', `#/${nextRoute}`);
+  } else {
+    history.replaceState({ route: nextRoute }, '', `#/${nextRoute}`);
+  }
+  route = nextRoute;
+  render();
+}
+
+function openLines() {
+  if (route !== 'settings') return;
+  history.pushState({ route: 'lines', from: 'settings' }, '', '#/lines');
+  route = 'lines';
+  render();
+}
+
+function backFromLines() {
+  if (history.state?.from === 'settings') {
+    history.back();
+  } else {
+    history.replaceState({ route: 'settings' }, '', '#/settings');
+    route = 'settings';
+    render();
+  }
+}
+
+function goBack() {
+  if (route === 'home') return;
+  history.back();
+}
+
+function wireRenderedContent() {
+  document.querySelectorAll('img[data-custom-avatar]').forEach((img) => {
+    img.addEventListener('error', () => {
+      if (img.dataset.fallbackApplied === '1') return;
+      img.dataset.fallbackApplied = '1';
+      img.removeAttribute('data-custom-avatar');
+      img.src = DEFAULT_AVATAR;
+      const hint = document.querySelector('[data-avatar-error]');
+      if (hint) {
+        hint.textContent = '这张图没加载出来，先用默认头像。检查一下链接，或换一张试试。';
+        hint.hidden = false;
+      }
+    });
+  });
+}
+
+function render({ preserveScroll = false } = {}) {
+  const app = document.getElementById('app');
+  if (!app) return;
+  const scrollY = window.scrollY;
+  if (route === 'focus' && !store.active && !celebration) {
+    route = 'home';
+    if (history.state?.route === 'focus') history.replaceState({ route: 'home' }, '', '#/home');
+  }
+  const safeRoute = ROUTES.includes(route) ? route : 'home';
+  let html;
+  switch (safeRoute) {
+    case 'focus':
+      html = focusPage();
+      break;
+    case 'forest':
+      html = forestPage();
+      break;
+    case 'stats':
+      html = statsPage();
+      break;
+    case 'settings':
+      html = settingsPage();
+      break;
+    case 'lines':
+      html = linesPage();
+      break;
+    default:
+      html = homePage();
+  }
+  app.innerHTML = html;
+  wireRenderedContent();
+  if (preserveScroll) window.scrollTo(0, scrollY);
+  else window.scrollTo(0, 0);
+  updateDocumentTitle();
+  syncWakeLock();
+}
+
+function handlePopState(event) {
+  const stateRoute =
+    event.state && typeof event.state.route === 'string' && ROUTES.includes(event.state.route)
+      ? event.state.route
+      : null;
+  let next = stateRoute || routeFromHash();
+
+  if (route === 'focus' && next !== 'focus') {
+    const active = store.active;
+    if (active?.status === 'running') {
+      const now = Date.now();
+      if (isDue(active, now)) {
+        finishActiveAsComplete();
+        celebration = null;
+      } else {
+        store.active = pauseSession(active, now);
+      }
+    }
+    celebration = null;
+    persist();
+  }
+
+  if (next === 'focus' && !store.active && !celebration) {
+    next = 'home';
+    history.replaceState({ route: 'home' }, '', '#/home');
+  }
+  if (next !== 'focus') celebration = null;
+  route = next;
+  render();
+}
+
+/* ------------------------------------------------------------------ */
+/* Event wiring and boot                                               */
+/* ------------------------------------------------------------------ */
+
+function handleAppClick(event) {
+  const target = event.target.closest?.('[data-action]');
+  if (!target) return;
+  const action = target.dataset.action;
+  switch (action) {
+    case 'open-time-picker':
+      openTimePicker();
+      break;
+    case 'start-session':
+      startSession();
+      break;
+    case 'resume-paused':
+      resumePausedFromHome();
+      break;
+    case 'abandon-paused':
+      requestStop();
+      break;
+    case 'toggle-pause':
+      togglePause();
+      break;
+    case 'stop-session':
+      requestStop();
+      break;
+    case 'companion-click':
+      handleCompanionClick();
+      break;
+    case 'focus-back':
+      history.back();
+      break;
+    case 'complete-home':
+      leaveAfterCompletion();
+      break;
+    case 'complete-again':
+      startAgainAfterCompletion();
+      break;
+    case 'open-tab':
+      navigatePrimary(target.dataset.route);
+      break;
+    case 'go-back':
+    case 'go-home':
+      goBack();
+      break;
+    case 'toggle-setting':
+      toggleSetting(target);
+      break;
+    case 'reset-avatar':
+      resetAvatar();
+      break;
+    case 'open-lines':
+      openLines();
+      break;
+    case 'export-backup':
+      exportBackup();
+      break;
+    case 'import-merge':
+      pickBackupFile('merge');
+      break;
+    case 'import-overwrite':
+      pickBackupFile('overwrite');
+      break;
+    case 'install-app':
+      installApp();
+      break;
+    case 'lines-back':
+      backFromLines();
+      break;
+    case 'select-lines-scene':
+      if (SCENE_IDS.includes(target.dataset.scene)) {
+        linesScene = target.dataset.scene;
+        render({ preserveScroll: true });
+      }
+      break;
+    case 'add-line':
+      openLineDialog(linesScene, null);
+      break;
+    case 'edit-line': {
+      const line = store.lines.find((item) => item.id === target.dataset.id);
+      if (line) openLineDialog(line.scene, line);
+      break;
+    }
+    case 'delete-line':
+      deleteLineById(target.dataset.id);
+      break;
+    default:
+      break;
+  }
+}
+
+async function deleteLineById(id) {
+  const line = store.lines.find((item) => item.id === id);
+  if (!line) return;
+  const ok = await confirmDialog({
+    title: '删除这句台词？',
+    messageHtml: `<p class="confirm-quote">“${escapeHtml(line.text)}”</p><p>删掉以后，抽取时就不会再出现它。</p>`,
+    confirmText: '删除',
+    cancelText: '先留着',
+    danger: true,
+  });
+  if (!ok) return;
+  store.lines = store.lines.filter((item) => item.id !== id);
+  for (const scene of SCENE_IDS) {
+    store.history[scene] = (store.history[scene] || []).filter((entry) => entry !== id);
+  }
+  persist();
+  render({ preserveScroll: true });
+  showToast('删掉啦');
+}
+
+function handleAppSubmit(event) {
+  const form = event.target;
+  if (!(form instanceof HTMLFormElement)) return;
+  if (form.dataset.form === 'avatar') {
+    event.preventDefault();
+    saveAvatarForm(form);
+  }
+}
+
+function handleAppChange(event) {
+  const target = event.target;
+  if (!(target instanceof HTMLElement)) return;
+  if (target.dataset.setting === 'avoidRepeat') {
+    const value = Number(target.value);
+    if (
+      !Number.isInteger(value) ||
+      value < MIN_AVOID_REPEAT ||
+      value > MAX_AVOID_REPEAT
+    ) {
+      target.value = store.settings.avoidRepeat;
+      showToast(`可以填 ${MIN_AVOID_REPEAT}–${MAX_AVOID_REPEAT} 之间的整数`);
+      return;
+    }
+    if (value === store.settings.avoidRepeat) return;
+    store.settings.avoidRepeat = value;
+    persist();
+    showToast(`好的，最近 ${value} 句内不重复`);
+  }
+}
+
+function handleVisibilityChange() {
+  if (document.visibilityState === 'visible') {
+    handleTick();
+    if (route === 'focus' && store.active?.status === 'running') updateFocusUI();
+    maybeAlertCompletion();
+  }
+  syncWakeLock();
+}
+
+function initRoute() {
+  const initial = routeFromHash();
+  let desired = 'home';
+
+  if (store.active?.status === 'running' && isDue(store.active, Date.now())) {
+    if (finishActiveAsComplete()) persist();
+  }
+
+  if (celebration) desired = 'focus';
+  else if (store.active?.status === 'running') desired = 'focus';
+  else if (store.active?.status === 'paused' && initial === 'focus') desired = 'focus';
+  else if (initial === 'focus') desired = 'home';
+  else desired = ROUTES.includes(initial) ? initial : 'home';
+
+  // Always keep a home entry underneath, so Android's back gesture and the
+  // header back button both have somewhere safe to return to.
+  history.replaceState({ route: 'home' }, '', '#/home');
+  if (desired !== 'home') {
+    history.pushState({ route: desired }, '', `#/${desired}`);
+  }
+  route = desired;
+  render();
+  maybeAlertCompletion();
+}
+
+function registerServiceWorker() {
+  if (!('serviceWorker' in navigator)) return;
+  const register = () => {
+    navigator.serviceWorker.register('./sw.js').catch(() => {
+      // The app still works online without a service worker.
+    });
+  };
+  if (document.readyState === 'complete') register();
+  else window.addEventListener('load', register, { once: true });
+}
+
+function bindEvents() {
+  const app = document.getElementById('app');
+  app.addEventListener('click', handleAppClick);
+  app.addEventListener('submit', handleAppSubmit);
+  app.addEventListener('change', handleAppChange);
+  window.addEventListener('popstate', handlePopState);
+  document.addEventListener('visibilitychange', handleVisibilityChange);
+  window.addEventListener('focus', () => {
+    handleTick();
+    syncWakeLock();
+  });
+  window.addEventListener('pageshow', (event) => {
+    if (event.persisted) handleTick();
+  });
+  document.addEventListener(
+    'pointerdown',
+    () => {
+      unlockAudio();
+    },
+    { once: true, passive: true },
+  );
+  document.addEventListener(
+    'keydown',
+    () => {
+      unlockAudio();
+    },
+    { once: true },
+  );
+  window.addEventListener('beforeinstallprompt', (event) => {
+    event.preventDefault();
+    deferredInstallPrompt = event;
+    if (route === 'settings') render({ preserveScroll: true });
+  });
+  window.addEventListener('appinstalled', () => {
+    deferredInstallPrompt = null;
+    showToast('已经装到桌面啦');
+    if (route === 'settings') render({ preserveScroll: true });
+  });
+}
+
+function boot() {
+  bindEvents();
+  initRoute();
+  window.setInterval(handleTick, 250);
+  registerServiceWorker();
+}
+
+boot();
