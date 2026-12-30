@@ -11,6 +11,20 @@
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-title" content="番茄小窝">
   <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <script>
+    (() => {
+      try {
+        const raw = JSON.parse(localStorage.getItem('fanqie-xiaowo-v1'));
+        if (raw && raw.settings && raw.settings.theme === 'minimal') {
+          document.documentElement.dataset.theme = 'minimal';
+          const meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.setAttribute('content', '#F2F1EE');
+        }
+      } catch (error) {
+        // First visit or blocked storage: the default cream theme is fine.
+      }
+    })();
+  </script>
   <link rel="manifest" href="./manifest.webmanifest">
   <link rel="icon" type="image/png" sizes="32x32" href="./icons/favicon-32.png">
   <link rel="apple-touch-icon" href="./icons/icon-180.png">

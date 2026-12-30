@@ -1,5 +1,5 @@
 // Bump this together with APP_VERSION in js/data.js whenever you publish changes.
-const VERSION = '0.1.0';
+const VERSION = '0.2.0';
 const CACHE_PREFIX = 'fanqie-xiaowo-';
 const CACHE_NAME = `${CACHE_PREFIX}shell-${VERSION}`;
 const IMAGE_CACHE_NAME = `${CACHE_PREFIX}images-${VERSION}`;
@@ -16,6 +16,7 @@ const APP_SHELL = [
   './js/timer.js',
   './js/dialogue.js',
   './js/stats.js',
+  './js/importer.js',
   './js/backup.js',
   './js/utils.js',
   './assets/avatar-default.svg',
@@ -55,6 +56,13 @@ self.addEventListener('activate', (event) => {
   );
 });
 
+self.addEventListener('message', (event) => {
+  if (event.data && event.data.type === 'GET_VERSION') {
+    const port = event.ports && event.ports[0];
+    if (port) port.postMessage({ version: VERSION });
+  }
+});
+
 self.addEventListener('fetch', (event) => {
   const request = event.request;
   if (request.method !== 'GET') return;
@@ -66,7 +74,9 @@ self.addEventListener('fetch', (event) => {
     event.respondWith(
       (async () => {
         try {
-          const response = await fetch(request);
+          // Ask the browser to revalidate HTTP cache so a fresh GitHub Pages
+          // deployment is picked up immediately while online.
+          const response = await fetch(request, { cache: 'no-cache' });
           if (response && response.ok) {
             const cache = await caches.open(CACHE_NAME);
             cache.put(INDEX_URL, response.clone()).catch(() => {});
@@ -85,39 +95,34 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Same-origin assets: answer from cache quickly, refresh in the background.
+  // Same-origin assets: network first, falling back to the cached shell offline.
+  // Cache-first here caused the old JS/CSS to survive a deployment until the
+  // site's browser data was cleared, so this intentionally prefers the network.
   if (url.origin === BASE.origin) {
     event.respondWith(
       (async () => {
         const cache = await caches.open(CACHE_NAME);
-        const cached = await cache.match(request);
-        const network = fetch(request)
-          .then((response) => {
-            if (response && response.ok) {
-              cache.put(request, response.clone()).catch(() => {});
-            }
-            return response;
-          })
-          .catch(() => null);
-
-        if (cached) {
-          event.waitUntil(network.catch(() => null));
-          return cached;
+        try {
+          const response = await fetch(request, { cache: 'no-cache' });
+          if (response && response.ok) {
+            cache.put(request, response.clone()).catch(() => {});
+          }
+          return response;
+        } catch {
+          const cached = await cache.match(request);
+          return cached || Response.error();
         }
-        const response = await network;
-        return response || Response.error();
       })(),
     );
     return;
   }
 
-  // Remote avatar images: cache them after the first load so offline mode still has a face.
+  // Remote avatar images: fetch fresh when online, keep a copy for offline mode.
   if (request.destination === 'image') {
     event.respondWith(
       (async () => {
         const cache = await caches.open(IMAGE_CACHE_NAME);
         const cached = await cache.match(request);
-        if (cached) return cached;
         try {
           const response = await fetch(request);
           if (response && (response.ok || response.type === 'opaque')) {
@@ -125,7 +130,7 @@ self.addEventListener('fetch', (event) => {
           }
           return response;
         } catch {
-          return Response.error();
+          return cached || Response.error();
         }
       })(),
     );

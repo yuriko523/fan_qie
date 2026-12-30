@@ -53,6 +53,24 @@ export function formatDuration(seconds) {
   return formatMinutes(Math.round((Number(seconds) || 0) / 60));
 }
 
+/** For the weekly / monthly tiles: 4.5 小时, 18 小时, 0.4 小时 */
+export function formatDecimalHours(seconds) {
+  const hours = Math.max(0, Number(seconds) || 0) / 3600;
+  const rounded = Math.round(hours * 10) / 10;
+  if (rounded <= 0) return '0 小时';
+  return `${Number.isInteger(rounded) ? rounded : rounded.toFixed(1)} 小时`;
+}
+
+/** For the historical total: 36 小时 25 分, 45 分, 2 小时 */
+export function formatHistoryDuration(seconds) {
+  const totalMinutes = Math.max(0, Math.round((Number(seconds) || 0) / 60));
+  const hours = Math.floor(totalMinutes / 60);
+  const minutes = totalMinutes % 60;
+  if (hours > 0 && minutes > 0) return `${hours} 小时 ${minutes} 分`;
+  if (hours > 0) return `${hours} 小时`;
+  return `${minutes} 分`;
+}
+
 export function startOfDay(value = new Date()) {
   const date = new Date(value);
   date.setHours(0, 0, 0, 0);

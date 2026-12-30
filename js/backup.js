@@ -2,11 +2,15 @@ import {
   APP_VERSION,
   BACKUP_APP_ID,
   BACKUP_SCHEMA_VERSION,
+  DEFAULT_CHARACTER_ID,
+  DEFAULT_CHARACTER_NAME,
   SCENE_IDS,
-  sanitizeHistory,
-  sanitizeLines,
+  resolveActiveCharacterId,
+  sanitizeCharacter,
+  sanitizeCharacters,
   sanitizeSessions,
   sanitizeSettings,
+  STORE_VERSION,
 } from './data.js';
 import { uid } from './utils.js';
 
@@ -18,6 +22,34 @@ function cloneHistory(history) {
   return result;
 }
 
+function cloneCharacter(character) {
+  return {
+    id: character.id,
+    name: character.name,
+    builtin: Boolean(character.builtin),
+    avatarUrl: character.avatarUrl,
+    lines: character.lines.map((line) => ({ id: line.id, scene: line.scene, text: line.text })),
+    history: cloneHistory(character.history),
+  };
+}
+
+function mergeLinesIntoCharacter(target, importedCharacter) {
+  const existingIds = new Set(target.lines.map((line) => line.id));
+  const existingTexts = new Set(target.lines.map((line) => `${line.scene}\u0000${line.text}`));
+  let added = 0;
+  for (const line of importedCharacter.lines) {
+    const textKey = `${line.scene}\u0000${line.text}`;
+    if (existingTexts.has(textKey)) continue;
+    let id = line.id;
+    if (!id || existingIds.has(id)) id = uid('line');
+    existingIds.add(id);
+    existingTexts.add(textKey);
+    target.lines.push({ id, scene: line.scene, text: line.text });
+    added += 1;
+  }
+  return added;
+}
+
 export function buildBackup(store, now = Date.now()) {
   return {
     app: BACKUP_APP_ID,
@@ -25,8 +57,8 @@ export function buildBackup(store, now = Date.now()) {
     appVersion: APP_VERSION,
     exportedAt: new Date(now).toISOString(),
     settings: { ...store.settings },
-    lines: store.lines.map((line) => ({ id: line.id, scene: line.scene, text: line.text })),
-    history: cloneHistory(store.history),
+    characters: store.characters.map(cloneCharacter),
+    activeCharacterId: store.activeCharacterId,
     sessions: store.sessions
       .map((session) => ({ ...session }))
       .sort((a, b) => a.completedAt - b.completedAt),
@@ -43,34 +75,69 @@ export function normalizeBackup(raw) {
   if (Number.isFinite(Number(raw.schemaVersion)) && Number(raw.schemaVersion) > BACKUP_SCHEMA_VERSION) {
     return { ok: false, error: '这份备份来自更新版本的应用，当前版本还读不了。' };
   }
-  if (!Array.isArray(raw.lines) || !Array.isArray(raw.sessions)) {
-    return { ok: false, error: '文件内容不完整，缺少台词或专注记录。' };
+  if (!Array.isArray(raw.sessions)) {
+    return { ok: false, error: '文件内容不完整，缺少专注记录。' };
   }
 
-  const lines = sanitizeLines(raw.lines);
-  const sessions = sanitizeSessions(raw.sessions);
-  const history = sanitizeHistory(raw.history, lines);
   const settings = sanitizeSettings(raw.settings);
+  const sessions = sanitizeSessions(raw.sessions);
+  let characters;
+  let activeCharacterId;
+  let sourceSchemaVersion = 1;
+
+  if (Array.isArray(raw.characters)) {
+    // v0.2 backup with companion characters.
+    characters = sanitizeCharacters(raw.characters);
+    activeCharacterId = resolveActiveCharacterId(characters, raw.activeCharacterId);
+    sourceSchemaVersion = 2;
+  } else if (Array.isArray(raw.lines)) {
+    // v0.1 backup: one line library + one avatar becomes the default character.
+    const legacySettings = raw.settings && typeof raw.settings === 'object' ? raw.settings : {};
+    characters = [
+      sanitizeCharacter(
+        {
+          id: DEFAULT_CHARACTER_ID,
+          name: DEFAULT_CHARACTER_NAME,
+          avatarUrl: legacySettings.avatarUrl,
+          lines: raw.lines,
+          history: raw.history,
+        },
+        { forceDefault: true },
+      ),
+    ];
+    activeCharacterId = DEFAULT_CHARACTER_ID;
+  } else {
+    return { ok: false, error: '文件内容不完整，缺少台词。' };
+  }
+
   return {
     ok: true,
     data: {
       settings,
-      lines,
-      history,
+      characters,
+      activeCharacterId,
       sessions,
       exportedAt: typeof raw.exportedAt === 'string' ? raw.exportedAt : '',
       appVersion: typeof raw.appVersion === 'string' ? raw.appVersion : '',
+      sourceSchemaVersion,
     },
   };
 }
 
 export function summarizeImport(data) {
   const lineCounts = Object.fromEntries(SCENE_IDS.map((scene) => [scene, 0]));
-  for (const line of data.lines) lineCounts[line.scene] = (lineCounts[line.scene] || 0) + 1;
+  let lines = 0;
+  for (const character of data.characters) {
+    for (const line of character.lines) {
+      lineCounts[line.scene] = (lineCounts[line.scene] || 0) + 1;
+      lines += 1;
+    }
+  }
   return {
     sessions: data.sessions.length,
-    lines: data.lines.length,
+    lines,
     lineCounts,
+    characters: data.characters.length,
     exportedAt: data.exportedAt || '',
   };
 }
@@ -78,25 +145,31 @@ export function summarizeImport(data) {
 export function mergeImport(store, imported) {
   const next = {
     ...store,
+    version: STORE_VERSION,
     settings: { ...store.settings },
-    lines: store.lines.map((line) => ({ ...line })),
-    history: cloneHistory(store.history),
+    characters: store.characters.map(cloneCharacter),
+    activeCharacterId: store.activeCharacterId,
     sessions: store.sessions.map((session) => ({ ...session })),
     active: store.active,
   };
 
-  const existingIds = new Set(next.lines.map((line) => line.id));
-  const existingTexts = new Set(next.lines.map((line) => `${line.scene}\u0000${line.text}`));
   let addedLines = 0;
-  for (const line of imported.lines) {
-    const textKey = `${line.scene}\u0000${line.text}`;
-    if (existingTexts.has(textKey)) continue;
-    let id = line.id;
-    if (!id || existingIds.has(id)) id = uid('line');
-    existingIds.add(id);
-    existingTexts.add(textKey);
-    next.lines.push({ id, scene: line.scene, text: line.text });
-    addedLines += 1;
+  let addedCharacters = 0;
+  const existingIds = new Set(next.characters.map((character) => character.id));
+
+  for (const importedCharacter of imported.characters) {
+    const existing = next.characters.find((character) => character.id === importedCharacter.id);
+    if (existing) {
+      addedLines += mergeLinesIntoCharacter(existing, importedCharacter);
+      continue;
+    }
+    const newCharacter = cloneCharacter(importedCharacter);
+    newCharacter.builtin = false;
+    if (!newCharacter.id || existingIds.has(newCharacter.id)) newCharacter.id = uid('character');
+    existingIds.add(newCharacter.id);
+    next.characters.push(newCharacter);
+    addedCharacters += 1;
+    addedLines += newCharacter.lines.length;
   }
 
   const existingSessionIds = new Set(next.sessions.map((session) => session.id));
@@ -114,16 +187,21 @@ export function mergeImport(store, imported) {
   }
   next.sessions.sort((a, b) => a.completedAt - b.completedAt);
 
-  return { store: next, addedLines, addedSessions };
+  return { store: next, addedLines, addedSessions, addedCharacters };
 }
 
 export function overwriteImport(store, imported) {
+  const characters = sanitizeCharacters(imported.characters);
+  const activeCharacterId = resolveActiveCharacterId(characters, imported.activeCharacterId);
   const next = {
     ...store,
+    version: STORE_VERSION,
     settings: { ...imported.settings },
-    lines: imported.lines.map((line) => ({ ...line })),
-    history: cloneHistory(imported.history),
-    sessions: imported.sessions.map((session) => ({ ...session })).sort((a, b) => a.completedAt - b.completedAt),
+    characters,
+    activeCharacterId,
+    sessions: imported.sessions
+      .map((session) => ({ ...session }))
+      .sort((a, b) => a.completedAt - b.completedAt),
     active: null,
   };
   return { store: next, clearedActive: Boolean(store.active) };

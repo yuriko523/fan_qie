@@ -1,6 +1,8 @@
 import {
   APP_NAME,
   APP_VERSION,
+  CHARACTER_NAME_MAX_LENGTH,
+  DEFAULT_CHARACTER_ID,
   LINE_MAX_LENGTH,
   MAX_AVOID_REPEAT,
   MAX_DURATION_MINUTES,
@@ -9,7 +11,10 @@ import {
   SCENES,
   SCENE_IDS,
   SCENE_NAMES,
+  THEMES,
+  THEME_IDS,
   loadStore,
+  sanitizeCharacter,
   saveStore,
 } from './data.js';
 import {
@@ -30,25 +35,30 @@ import {
   overwriteImport,
   summarizeImport,
 } from './backup.js';
+import { mergeImportedLines, parseDialogueTxt } from './importer.js';
 import {
-  durationParts,
   escapeHtml,
   formatClock,
+  formatDecimalHours,
+  formatHistoryDuration,
   formatHomeDate,
   formatLocalDateTime,
   formatMinutes,
-  formatMonthLabel,
-  formatWeekRange,
   greetingFor,
   isValidImageUrl,
   uid,
 } from './utils.js';
 
-const ROUTES = ['home', 'focus', 'forest', 'stats', 'settings', 'lines'];
+const ROUTES = ['home', 'focus', 'forest', 'stats', 'settings', 'lines', 'characters'];
 const PRIMARY_TABS = ['forest', 'stats', 'settings'];
 const DEFAULT_AVATAR = './assets/avatar-default.svg';
 const RING_RADIUS = 132;
 const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS;
+const SPEECH_TYPE_MS = 45;
+const SPEECH_TYPE_MAX_MS = 4000;
+const SPEECH_HOLD_MS = 5000;
+const SPEECH_FADE_MS = 400;
+const THEME_COLORS = { cream: '#FAF4E8', minimal: '#F2F1EE' };
 const PRESETS = [
   { minutes: 15, num: '15', unit: '分钟', tag: '短一点' },
   { minutes: 25, num: '25', unit: '分钟', tag: '刚刚好' },
@@ -67,6 +77,10 @@ const SPRIG_SVG = `
     <path d="M35 38c1-8 2-15 5-22" fill="none" stroke="#3E5542" stroke-width="2.6" stroke-linecap="round"/>
     <path d="M33 38c-1-5-2-9-5-13" fill="none" stroke="#3E5542" stroke-width="2.2" stroke-linecap="round"/>
   </svg>`;
+const prefersReducedMotion =
+  typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+    ? window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    : false;
 
 let store = loadStore();
 let route = 'home';
@@ -78,21 +92,83 @@ let audioCtx = null;
 let deferredInstallPrompt = null;
 let lastDocumentTitle = '';
 let storagePersistRequested = false;
+let speechFrame = null;
+let speechAnnouncedKey = '';
+let swRegistration = null;
+let hadServiceWorkerController = false;
 
 /* ------------------------------------------------------------------ */
-/* Small view helpers                                                  */
+/* Characters, avatar and theme helpers                               */
+/* ------------------------------------------------------------------ */
+
+function getActiveCharacter() {
+  let character = store.characters.find((item) => item.id === store.activeCharacterId);
+  if (!character) {
+    character = store.characters.find((item) => item.builtin) || store.characters[0];
+    if (character) store.activeCharacterId = character.id;
+  }
+  return character;
+}
+
+function clearActiveDialogue() {
+  if (store.active?.dialogue) store.active.dialogue = null;
+}
+
+function isStandalone() {
+  return (
+    window.matchMedia('(display-mode: standalone)').matches ||
+    window.navigator.standalone === true
+  );
+}
+
+function applyTheme(theme = store.settings.theme) {
+  const normalized = theme === 'minimal' ? 'minimal' : 'cream';
+  document.documentElement.dataset.theme = normalized;
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) meta.setAttribute('content', THEME_COLORS[normalized]);
+}
+
+function setTheme(theme) {
+  if (!THEME_IDS.includes(theme) || store.settings.theme === theme) return;
+  store.settings.theme = theme;
+  persist();
+  applyTheme(theme);
+  document.querySelectorAll('[data-action="set-theme"]').forEach((button) => {
+    const active = button.dataset.theme === theme;
+    button.classList.toggle('is-active', active);
+    button.setAttribute('aria-checked', String(active));
+  });
+}
+
+function initialAvatarDataUri(name) {
+  const initial = Array.from(String(name).trim())[0] || '?';
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120"><rect width="120" height="120" rx="60" fill="#E5E7E0"/><text x="60" y="78" text-anchor="middle" font-family="Arial, sans-serif" font-size="52" font-weight="600" fill="#586355">${escapeHtml(initial)}</text></svg>`;
+  return `data:image/svg+xml;charset=UTF-8,${encodeURIComponent(svg)}`;
+}
+
+function avatarFor(character, alt = '') {
+  const builtin = Boolean(character?.builtin);
+  const name = character?.name || '';
+  const fallback = builtin ? DEFAULT_AVATAR : initialAvatarDataUri(name);
+  let src = fallback;
+  let custom = false;
+  if (character?.avatarUrl) {
+    src = character.avatarUrl;
+    custom = true;
+  }
+  return `<img class="avatar-img" src="${escapeHtml(src)}" alt="${escapeHtml(alt)}" draggable="false"${
+    custom
+      ? ` data-custom-avatar="true" data-fallback-src="${escapeHtml(fallback)}"`
+      : ''
+  }>`;
+}
+
+/* ------------------------------------------------------------------ */
+/* Shared view helpers                                                 */
 /* ------------------------------------------------------------------ */
 
 function icon(name, extraClass = '') {
   return `<svg class="icon ${extraClass}" aria-hidden="true"><use href="#i-${name}"></use></svg>`;
-}
-
-function avatarImg(url = '', alt = '') {
-  const custom = Boolean(url);
-  const src = custom ? url : DEFAULT_AVATAR;
-  return `<img class="avatar-img" src="${escapeHtml(src)}" alt="${escapeHtml(alt)}" draggable="false"${
-    custom ? ' data-custom-avatar="true"' : ''
-  }>`;
 }
 
 function bottomNav(active) {
@@ -112,15 +188,11 @@ function pageTop() {
   </div>`;
 }
 
-function durationMarkup(seconds) {
-  const { totalMinutes, hours, minutes } = durationParts(seconds);
-  if (totalMinutes <= 0) {
-    return '<span class="stat-num">0</span><span class="stat-unit">分钟</span>';
-  }
-  let html = '';
-  if (hours > 0) html += `<span class="stat-num">${hours}</span><span class="stat-unit">小时</span>`;
-  if (minutes > 0) html += `<span class="stat-num">${minutes}</span><span class="stat-unit">分钟</span>`;
-  return html;
+function secondaryTop(action, markIcon, backLabel) {
+  return `<div class="page-top-row">
+    <button class="icon-btn" type="button" data-action="${action}" aria-label="${backLabel}">${icon('arrow-left')}</button>
+    <span class="page-mark" aria-hidden="true">${icon(markIcon)}</span>
+  </div>`;
 }
 
 /* ------------------------------------------------------------------ */
@@ -179,20 +251,24 @@ function homePage(now = new Date()) {
   </main>`;
 }
 
+function dialogueSlotMarkup() {
+  return `<div class="dialogue-slot" id="dialogue-slot" aria-hidden="true">
+      <p class="dialogue-text" id="dialogue-text"></p>
+    </div>
+    <p class="sr-only" id="speech-live" role="status" aria-live="polite"></p>`;
+}
+
 function focusPage() {
   if (celebration) return completionPage();
   const active = store.active;
   if (!active) return '';
+  const character = getActiveCharacter();
 
   const running = active.status === 'running';
   const now = Date.now();
   const remaining = remainingMs(active, now);
   const ratio = progress(active, now);
   const timeText = formatClock(remaining);
-  const hasDialogue = Boolean(active.dialogue && active.dialogue.text);
-  const bubble = hasDialogue
-    ? `<div class="speech-bubble" id="speech-bubble" role="status" aria-live="polite">${escapeHtml(active.dialogue.text)}</div>`
-    : `<div class="speech-bubble is-empty" id="speech-bubble" role="status" aria-live="polite"><span class="speech-hint">轻点小头像，听我说句话</span></div>`;
 
   return `<main class="screen focus-screen" data-status="${active.status}">
     <header class="focus-top">
@@ -233,9 +309,9 @@ function focusPage() {
       </div>
       <section class="companion" aria-label="陪伴">
         <button class="avatar-btn" type="button" data-action="companion-click" aria-label="点小头像，听我说句话">
-          <span class="avatar-frame">${avatarImg(store.settings.avatarUrl)}</span>
+          <span class="avatar-frame">${avatarFor(character)}</span>
         </button>
-        ${bubble}
+        ${dialogueSlotMarkup()}
       </section>
     </div>
   </main>`;
@@ -243,43 +319,32 @@ function focusPage() {
 
 function completionPage() {
   const item = celebration;
-  const line = item.line?.text || '';
+  const character = getActiveCharacter();
   const petals = [1, 2, 3, 4, 5, 6, 7]
     .map((index) => `<span class="petal petal-${index}" aria-hidden="true"></span>`)
     .join('');
   return `<main class="screen complete-screen">
-    <header class="focus-top">
-      <span class="focus-top-spacer" aria-hidden="true"></span>
-      <div class="focus-status is-complete"><span class="status-dot" aria-hidden="true"></span>本轮完成</div>
-      <span class="focus-top-spacer" aria-hidden="true"></span>
-    </header>
     <div class="complete-main">
       <div class="complete-badge" aria-hidden="true">
         ${petals}
         <span class="complete-badge-inner">${icon('check')}</span>
       </div>
-      <p class="complete-overline">这一轮，收工啦</p>
       <h1 class="complete-title">专注完成</h1>
       <p class="complete-summary">刚刚好，认真了 <strong>${formatMinutes(item.durationSeconds / 60)}</strong>。</p>
-      ${
-        line
-          ? `<section class="complete-companion" aria-label="小头像和台词">
-              <div class="avatar-static"><span class="avatar-frame">${avatarImg(store.settings.avatarUrl)}</span></div>
-              <div class="speech-bubble complete-bubble" role="status">${escapeHtml(line)}</div>
-            </section>`
-          : ''
-      }
+      <section class="complete-companion" aria-label="陪伴">
+        <div class="avatar-static"><span class="avatar-frame">${avatarFor(character)}</span></div>
+        ${dialogueSlotMarkup()}
+      </section>
       <div class="complete-actions">
         <button class="btn btn-primary" type="button" data-action="complete-home">回到主页</button>
         <button class="btn btn-secondary" type="button" data-action="complete-again">再来一轮</button>
       </div>
-      <p class="complete-foot">已记入专注记录和统计</p>
     </div>
   </main>`;
 }
 
 /* ------------------------------------------------------------------ */
-/* Forest placeholder, stats, settings, line library                   */
+/* Forest placeholder, stats, settings, line library, characters       */
 /* ------------------------------------------------------------------ */
 
 function emptyForestSvg() {
@@ -318,8 +383,7 @@ function emptyForestSvg() {
   </svg>`;
 }
 
-function forestPage(now = new Date()) {
-  const monthCount = computeStats(store.sessions, now.getTime()).month.count;
+function forestPage() {
   return `<main class="screen page-screen forest-screen">
     ${pageTop()}
     <h1 class="page-title">森林</h1>
@@ -329,49 +393,78 @@ function forestPage(now = new Date()) {
       <div class="forest-copy">
         <span class="pill-note">${icon('sprout')} 小森林还在发芽</span>
         <h2>先攒着，等你来种</h2>
-        <p>等你的树苗贴图画好，我们就把它们种进来。这个月完成的 <strong>${monthCount}</strong> 次专注，已经替你收好啦。</p>
         <button class="btn btn-secondary btn-small" type="button" data-action="go-home">去专注一会儿</button>
       </div>
     </section>
-    <p class="section-note">${icon('info')} 森林会在后续版本里补上，先把专注和陪伴用顺手。</p>
     ${bottomNav('forest')}
   </main>`;
 }
 
-function statCard(label, tone, stat, foot) {
-  return `<article class="stat-card ${tone}">
-    <div class="stat-head">
-      <span class="stat-label">${label}</span>
-      <span class="stat-chip">${stat.count} 个番茄</span>
-    </div>
-    <div class="stat-value">${durationMarkup(stat.seconds)}</div>
-    <div class="stat-foot">${foot}</div>
-  </article>`;
-}
-
 function statsPage(now = new Date()) {
   const stats = computeStats(store.sessions, now.getTime());
-  const totalFoot = stats.total.days > 0 ? `${stats.total.days} 天有专注记录` : '第一段专注在等你';
+  const maxDay = Math.max(...stats.weekDays.map((day) => day.seconds), 0);
+  const todayValue = formatMinutes(stats.today.seconds / 60);
+  const chartLabel = `本周专注趋势：${stats.weekDays
+    .map((day) => `周${day.label} ${formatMinutes(day.seconds / 60)}`)
+    .join('，')}`;
+
   return `<main class="screen page-screen stats-screen">
     ${pageTop()}
-    <h1 class="page-title">统计</h1>
+    <h1 class="page-title">专注统计</h1>
     <p class="page-lead">每一次专注，都算数。</p>
-    <section class="stat-list" aria-label="专注统计">
-      ${statCard('本周', 'tone-week', stats.week, formatWeekRange(now))}
-      ${statCard('本月', 'tone-month', stats.month, formatMonthLabel(now))}
-      ${statCard('累计', 'tone-total', stats.total, totalFoot)}
+    <section class="stats-board" aria-label="专注统计">
+      <article class="today-card">
+        <div class="stat-label">今日专注</div>
+        <div class="today-value${todayValue.length > 6 ? ' is-long' : ''}">${todayValue}</div>
+        <div class="today-foot">完成 ${stats.today.count} 个番茄钟</div>
+      </article>
+      <div class="summary-tiles">
+        <article class="summary-tile tile-week">
+          <div class="stat-label">本周累计</div>
+          <div class="summary-value">${formatDecimalHours(stats.week.seconds)}</div>
+        </article>
+        <article class="summary-tile tile-month">
+          <div class="stat-label">本月累计</div>
+          <div class="summary-value">${formatDecimalHours(stats.month.seconds)}</div>
+        </article>
+      </div>
+      <h2 class="trend-title">本周专注趋势</h2>
+      <div class="trend-chart${maxDay > 0 ? '' : ' is-empty'}" role="img" aria-label="${escapeHtml(chartLabel)}">
+        ${stats.weekDays
+          .map((day) => {
+            const height = maxDay > 0 ? (day.seconds / maxDay) * 100 : 0;
+            return `<div class="trend-day${day.isToday ? ' is-today' : ''}${day.seconds > 0 ? ' has-data' : ''}">
+              <div class="trend-bar-wrap">${
+                day.seconds > 0
+                  ? `<span class="trend-bar" style="height:${Math.max(5, height).toFixed(1)}%"></span>`
+                  : ''
+              }</div>
+              <span class="trend-label">${day.label}</span>
+            </div>`;
+          })
+          .join('')}
+      </div>
+      <div class="stats-divider"></div>
+      <div class="history-rows">
+        <div class="history-row">
+          <span>历史累计专注</span>
+          <strong>${formatHistoryDuration(stats.total.seconds)}</strong>
+        </div>
+        <div class="history-row">
+          <span>累计完成番茄钟</span>
+          <strong>${stats.total.count} 个</strong>
+        </div>
+      </div>
     </section>
-    <p class="section-note">${icon('info')} 以完成的时刻归档，中途放弃不计入；一周从周一开始算。</p>
     ${bottomNav('stats')}
   </main>`;
 }
 
-function toggleRow(key, name, desc) {
+function toggleRow(key, name) {
   const checked = Boolean(store.settings[key]);
   return `<div class="setting-row">
     <div class="setting-copy">
       <div class="setting-name">${name}</div>
-      <div class="setting-desc">${desc}</div>
     </div>
     <button class="switch${checked ? ' is-on' : ''}" type="button" role="switch" aria-checked="${checked}" aria-label="${name}" data-action="toggle-setting" data-key="${key}">
       <span class="switch-knob"></span>
@@ -379,34 +472,34 @@ function toggleRow(key, name, desc) {
   </div>`;
 }
 
-function actionRow(action, iconName, title, desc, meta = '') {
+function actionRow(action, iconName, title, meta = '') {
   return `<button class="action-row" type="button" data-action="${action}">
     <span class="row-icon">${icon(iconName)}</span>
     <span class="setting-copy">
       <span class="setting-name">${title}</span>
-      <span class="setting-desc">${desc}</span>
     </span>
-    ${meta ? `<span class="row-meta">${meta}</span>` : ''}
+    ${meta ? `<span class="row-meta">${escapeHtml(meta)}</span>` : ''}
     ${icon('chevron-right', 'row-chevron')}
   </button>`;
 }
 
-function installCardMarkup() {
-  const standalone =
-    window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone === true;
-  if (standalone) {
-    return `<div class="install-note">${icon('check')} 已经作为应用运行，可以离线使用。</div>`;
-  }
-  if (deferredInstallPrompt) {
-    return `<button class="btn btn-secondary btn-wide" type="button" data-action="install-app">${icon('download')} 安装到桌面</button>
-      <p class="install-hint">安装后会像普通 App 一样出现在桌面。</p>`;
-  }
-  return `<p class="install-hint">想装到桌面：点 Chrome 右上角菜单，选「安装应用」或「添加到主屏幕」。</p>`;
+function themeRow() {
+  return `<div class="setting-row theme-row">
+    <div class="setting-copy">
+      <div class="setting-name">主题</div>
+    </div>
+    <div class="segmented theme-segmented" role="radiogroup" aria-label="主题">
+      ${THEMES.map(
+        (theme) => `<button class="seg-btn${store.settings.theme === theme.id ? ' is-active' : ''}" type="button" role="radio" aria-checked="${store.settings.theme === theme.id}" data-action="set-theme" data-theme="${theme.id}">${theme.name}</button>`,
+      ).join('')}
+    </div>
+  </div>`;
 }
 
 function settingsPage() {
-  const avatarUrl = store.settings.avatarUrl;
-  const lineCount = store.lines.length;
+  const character = getActiveCharacter();
+  const lineCount = character.lines.length;
+  const canInstall = !isStandalone() && Boolean(deferredInstallPrompt);
   return `<main class="screen page-screen settings-screen">
     ${pageTop()}
     <h1 class="page-title">设置</h1>
@@ -414,35 +507,25 @@ function settingsPage() {
 
     <h2 class="section-label">专注</h2>
     <section class="card">
-      ${toggleRow('wakeLock', '屏幕常亮', '停留在专注页时，让屏幕保持亮着。')}
-      ${toggleRow('sound', '完成提示音', '倒计时结束时，轻轻响一声。')}
-      ${toggleRow('vibrate', '完成震动', '倒计时结束时，让手机震一下。')}
+      ${toggleRow('wakeLock', '屏幕常亮')}
+      ${toggleRow('sound', '完成提示音')}
+      ${toggleRow('vibrate', '完成震动')}
     </section>
-    <p class="section-note">${icon('info')} 屏幕常亮只在专注页开着时有效；锁屏或切走后会失效。</p>
 
     <h2 class="section-label">陪伴</h2>
     <section class="card">
-      <div class="avatar-setting">
-        <div class="avatar-setting-top">
-          <span class="avatar-preview"><span class="avatar-frame">${avatarImg(avatarUrl, '头像预览')}</span></span>
-          <div class="setting-copy">
-            <div class="setting-name">小头像</div>
-            <div class="setting-desc">粘贴图床的图片直链，建议用 https。</div>
-          </div>
-        </div>
-        <form class="avatar-form" data-form="avatar" novalidate>
-          <label class="sr-only" for="avatar-url">头像图片链接</label>
-          <input id="avatar-url" name="avatarUrl" class="text-input" type="url" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="https://…" value="${escapeHtml(avatarUrl)}" maxlength="2048">
-          <button class="btn btn-small btn-dark" type="submit">保存</button>
-        </form>
-        <p class="field-error" data-avatar-error hidden></p>
-        ${avatarUrl ? `<button class="quiet-link quiet-small" type="button" data-action="reset-avatar">恢复默认头像</button>` : ''}
-      </div>
-      ${actionRow('open-lines', 'quote', '台词库', '开始、专注过程中、完成时说的话，都在这里改。', `${lineCount} 句`)}
+      <button class="action-row character-row" type="button" data-action="open-characters">
+        <span class="row-avatar"><span class="avatar-frame avatar-frame-sm">${avatarFor(character)}</span></span>
+        <span class="setting-copy">
+          <span class="setting-name">陪伴角色</span>
+        </span>
+        <span class="row-meta">${escapeHtml(character.name)}</span>
+        ${icon('chevron-right', 'row-chevron')}
+      </button>
+      ${actionRow('open-lines', 'quote', '台词库', `${lineCount} 句`)}
       <div class="setting-row">
         <div class="setting-copy">
           <div class="setting-name">台词防重复</div>
-          <div class="setting-desc">同一个场景里，最近说过的这几句先不抽。</div>
         </div>
         <label class="repeat-control">最近
           <input type="number" min="${MIN_AVOID_REPEAT}" max="${MAX_AVOID_REPEAT}" step="1" inputmode="numeric" value="${store.settings.avoidRepeat}" data-setting="avoidRepeat" aria-label="防重复句数">
@@ -451,22 +534,29 @@ function settingsPage() {
       </div>
     </section>
 
+    <h2 class="section-label">外观</h2>
+    <section class="card">
+      ${themeRow()}
+    </section>
+
     <h2 class="section-label">数据</h2>
     <section class="card">
-      ${actionRow('export-backup', 'download', '导出备份', '保存成 JSON 文件，自己留一份底。')}
-      ${actionRow('import-merge', 'upload', '合并导入', '追加记录和台词，不重复添加；本机设置不变。')}
-      ${actionRow('import-overwrite', 'upload', '覆盖导入', '用备份完整替换本机数据，会先让你确认。')}
+      ${actionRow('export-backup', 'download', '导出备份')}
+      ${actionRow('import-merge', 'upload', '合并导入')}
+      ${actionRow('import-overwrite', 'upload', '覆盖导入')}
     </section>
-    <p class="section-note">${icon('info')} 备份里有设置、台词和已完成的记录；正在进行或暂停中的那一轮不会写进去。</p>
 
-    <h2 class="section-label">安装</h2>
-    <section class="card install-card">
-      ${installCardMarkup()}
-    </section>
+    ${
+      canInstall
+        ? `<h2 class="section-label">安装</h2>
+          <section class="card">
+            ${actionRow('install-app', 'download', '安装到桌面')}
+          </section>`
+        : ''
+    }
 
     <footer class="settings-footer">
       <span>${APP_NAME} v${APP_VERSION}</span>
-      <span>数据只保存在这台设备上</span>
     </footer>
     ${bottomNav('settings')}
   </main>`;
@@ -484,23 +574,27 @@ function lineItem(line) {
 }
 
 function linesPage() {
+  const character = getActiveCharacter();
   const scene = SCENES.find((item) => item.id === linesScene) || SCENES[0];
-  const lines = store.lines.filter((line) => line.scene === scene.id);
+  const lines = character.lines.filter((line) => line.scene === scene.id);
   return `<main class="screen page-screen lines-screen">
-    <div class="page-top-row">
-      <button class="icon-btn" type="button" data-action="lines-back" aria-label="返回设置">${icon('arrow-left')}</button>
-      <span class="page-mark" aria-hidden="true">${icon('quote')}</span>
-    </div>
+    ${secondaryTop('lines-back', 'quote', '返回设置')}
     <h1 class="page-title">台词库</h1>
-    <p class="page-lead">${scene.hint}。合心意就留着，不合心意就换掉。</p>
+    <div class="character-context">
+      <span class="avatar-frame avatar-frame-xs">${avatarFor(character)}</span>
+      <span class="character-context-name">${escapeHtml(character.name)}</span>
+    </div>
     <div class="segmented" role="tablist" aria-label="台词场景">
       ${SCENES.map(
         (item) => `<button class="seg-btn${item.id === scene.id ? ' is-active' : ''}" type="button" role="tab" aria-selected="${item.id === scene.id}" data-action="select-lines-scene" data-scene="${item.id}">${item.name}</button>`,
       ).join('')}
     </div>
     <div class="lines-toolbar">
-      <span class="lines-count">${scene.name} · 共 ${lines.length} 句</span>
-      <button class="btn btn-primary btn-small" type="button" data-action="add-line">${icon('plus')} 添加一句</button>
+      <span class="lines-count">共 ${lines.length} 句</span>
+      <div class="lines-actions">
+        <button class="btn btn-secondary btn-small" type="button" data-action="import-lines">${icon('upload')} 导入</button>
+        <button class="btn btn-primary btn-small" type="button" data-action="add-line">${icon('plus')} 添加</button>
+      </div>
     </div>
     <div id="lines-panel" role="tabpanel" aria-label="${scene.name}台词">
       ${
@@ -509,11 +603,46 @@ function linesPage() {
           : `<div class="empty-lines">
               <span class="empty-icon" aria-hidden="true">${icon('quote')}</span>
               <h2>这个场景还没有台词</h2>
-              <p>点「添加一句」，下次就会随机抽到它。</p>
             </div>`
       }
     </div>
-    <p class="section-note">${icon('info')} 最近不重复的句数，可以在「设置」里调整。</p>
+  </main>`;
+}
+
+function charactersPage() {
+  const list = store.characters
+    .map((character) => {
+      const active = character.id === store.activeCharacterId;
+      const safeId = escapeHtml(character.id);
+      const safeName = escapeHtml(character.name);
+      return `<article class="character-card${active ? ' is-active' : ''}">
+        <button class="character-main" type="button" data-action="select-character" data-id="${safeId}" aria-pressed="${active}">
+          <span class="avatar-frame character-avatar">${avatarFor(character)}</span>
+          <span class="character-copy">
+            <span class="character-name">${safeName}</span>
+            <span class="character-badges">${active ? '<span class="badge badge-active">使用中</span>' : ''}${character.builtin ? '<span class="badge">默认</span>' : ''}</span>
+          </span>
+        </button>
+        <div class="character-actions">
+          <button class="mini-icon-btn" type="button" data-action="edit-character" data-id="${safeId}" aria-label="编辑${safeName}">${icon('edit')}</button>
+          ${
+            character.builtin
+              ? ''
+              : `<button class="mini-icon-btn is-danger" type="button" data-action="delete-character" data-id="${safeId}" aria-label="删除${safeName}">${icon('trash')}</button>`
+          }
+        </div>
+      </article>`;
+    })
+    .join('');
+
+  return `<main class="screen page-screen lines-screen characters-screen">
+    ${secondaryTop('characters-back', 'sprout', '返回设置')}
+    <h1 class="page-title">陪伴角色</h1>
+    <div class="lines-toolbar characters-toolbar">
+      <span class="lines-count">共 ${store.characters.length} 个</span>
+      <button class="btn btn-primary btn-small" type="button" data-action="add-character">${icon('plus')} 添加</button>
+    </div>
+    <div class="character-list">${list}</div>
   </main>`;
 }
 
@@ -626,10 +755,7 @@ function openTimePicker() {
   dialog.innerHTML = `<div class="sheet">
     <div class="sheet-handle" aria-hidden="true"></div>
     <div class="sheet-head">
-      <div>
-        <h2 class="sheet-title" id="${titleId}">专注多久？</h2>
-        <p class="sheet-sub">选一个合适的长度，不用勉强。</p>
-      </div>
+      <h2 class="sheet-title" id="${titleId}">专注多久？</h2>
       <button class="icon-btn sheet-close" type="button" aria-label="关闭选时长" data-sheet-close>${icon('close')}</button>
     </div>
     <div class="preset-grid">
@@ -641,7 +767,7 @@ function openTimePicker() {
       ).join('')}
     </div>
     <form class="custom-form" id="custom-time-form" novalidate>
-      <label class="custom-label" for="custom-minutes">或者，自己定一个</label>
+      <label class="custom-label" for="custom-minutes">自定义</label>
       <div class="custom-row">
         <div class="custom-field">
           <input class="text-input custom-input" id="custom-minutes" type="number" inputmode="numeric" min="${MIN_DURATION_MINUTES}" max="${MAX_DURATION_MINUTES}" step="1" value="${current}" autocomplete="off">
@@ -651,7 +777,6 @@ function openTimePicker() {
       </div>
       <p class="field-error" id="custom-time-error" hidden></p>
     </form>
-    <p class="sheet-hint">最短 ${MIN_DURATION_MINUTES} 分钟，最长 ${MAX_DURATION_MINUTES} 分钟。选好后，点主界面的「开始」。</p>
   </div>`;
   const close = () => closeDialog(dialog);
   const choose = (minutes) => {
@@ -696,13 +821,14 @@ function openTimePicker() {
 
 function openLineDialog(scene, existing = null) {
   const editing = Boolean(existing);
+  const character = getActiveCharacter();
   const titleId = uid('dialog-title');
   const dialog = document.createElement('dialog');
   dialog.className = 'modal-dialog line-dialog';
   dialog.setAttribute('aria-labelledby', titleId);
   dialog.innerHTML = `<div class="modal-card">
-    <h2 class="modal-title" id="${titleId}">${editing ? '编辑这句台词' : '添加一句台词'}</h2>
-    <p class="modal-sub">场景：${escapeHtml(SCENE_NAMES[scene])}</p>
+    <h2 class="modal-title" id="${titleId}">${editing ? '编辑台词' : '添加台词'}</h2>
+    <p class="modal-sub">${escapeHtml(character.name)} · ${escapeHtml(SCENE_NAMES[scene])}</p>
     <form class="line-form" novalidate>
       <label class="sr-only" for="line-text">台词内容</label>
       <textarea class="line-textarea" id="line-text" rows="4" maxlength="${LINE_MAX_LENGTH}" placeholder="写一句想听它说的话…">${escapeHtml(existing?.text || '')}</textarea>
@@ -711,8 +837,8 @@ function openLineDialog(scene, existing = null) {
         <p class="field-error" data-line-error hidden></p>
       </div>
       <div class="modal-actions">
-        <button class="btn btn-quiet" type="button" data-line-cancel>再想想</button>
-        <button class="btn btn-primary" type="submit">${editing ? '保存修改' : '加进台词库'}</button>
+        <button class="btn btn-quiet" type="button" data-line-cancel>取消</button>
+        <button class="btn btn-primary" type="submit">${editing ? '保存' : '添加'}</button>
       </div>
     </form>
   </div>`;
@@ -746,30 +872,30 @@ function openLineDialog(scene, existing = null) {
       textarea.focus();
       return;
     }
-    const duplicate = store.lines.some(
+    const duplicate = character.lines.some(
       (line) => line.scene === scene && line.text === text && line.id !== existing?.id,
     );
     if (duplicate) {
-      error.textContent = '这个场景里已经有同一句啦，换一句试试。';
+      error.textContent = '已经有一句一样的了。';
       error.hidden = false;
       textarea.setAttribute('aria-invalid', 'true');
       textarea.focus();
       return;
     }
     if (editing) {
-      const target = store.lines.find((line) => line.id === existing.id);
+      const target = character.lines.find((line) => line.id === existing.id);
       if (!target) {
         close();
         return;
       }
       target.text = text;
     } else {
-      store.lines.push({ id: uid('line'), scene, text });
+      character.lines.push({ id: uid('line'), scene, text });
     }
     persist();
     close();
     render({ preserveScroll: true });
-    showToast(editing ? '台词已更新' : '已经加进台词库啦');
+    showToast(editing ? '已保存' : '已添加');
   });
   dialog.addEventListener('cancel', (event) => {
     event.preventDefault();
@@ -784,6 +910,218 @@ function openLineDialog(scene, existing = null) {
   textarea.setSelectionRange(textarea.value.length, textarea.value.length);
 }
 
+function openCharacterDialog(characterId = null) {
+  const existing = characterId
+    ? store.characters.find((character) => character.id === characterId)
+    : null;
+  const editing = Boolean(existing);
+  if (characterId && !existing) return;
+
+  const titleId = uid('dialog-title');
+  const dialog = document.createElement('dialog');
+  dialog.className = 'modal-dialog character-dialog';
+  dialog.setAttribute('aria-labelledby', titleId);
+  dialog.innerHTML = `<div class="modal-card">
+    <h2 class="modal-title" id="${titleId}">${editing ? '编辑角色' : '添加角色'}</h2>
+    <form class="character-form" novalidate>
+      <div class="character-preview-wrap">
+        <span class="avatar-frame avatar-frame-lg" data-character-preview>${avatarFor(
+          existing || { builtin: false, name: '新角色', avatarUrl: '' },
+          '头像预览',
+        )}</span>
+      </div>
+      <label class="form-label" for="character-name">名字</label>
+      <input class="text-input" id="character-name" type="text" maxlength="${CHARACTER_NAME_MAX_LENGTH}" autocomplete="off" value="${escapeHtml(existing?.name || '')}" placeholder="给角色起个名字">
+      <label class="form-label" for="character-avatar-url">头像链接（可选）</label>
+      <input class="text-input" id="character-avatar-url" type="url" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="2048" placeholder="https://…" value="${escapeHtml(existing?.avatarUrl || '')}">
+      <p class="field-error" data-character-error hidden></p>
+      <div class="modal-actions">
+        <button class="btn btn-quiet" type="button" data-character-cancel>取消</button>
+        <button class="btn btn-primary" type="submit">${editing ? '保存' : '添加'}</button>
+      </div>
+    </form>
+  </div>`;
+  const close = () => closeDialog(dialog);
+  const form = dialog.querySelector('.character-form');
+  const nameInput = dialog.querySelector('#character-name');
+  const urlInput = dialog.querySelector('#character-avatar-url');
+  const preview = dialog.querySelector('[data-character-preview]');
+  const error = dialog.querySelector('[data-character-error]');
+  const builtin = editing ? existing.builtin : false;
+
+  const updatePreview = () => {
+    const name = nameInput.value.trim() || (editing ? existing.name : '新角色');
+    const rawUrl = urlInput.value.trim();
+    const avatarUrl = rawUrl && isValidImageUrl(rawUrl) ? rawUrl : '';
+    preview.innerHTML = avatarFor({ builtin, name, avatarUrl }, '头像预览');
+    wireRenderedContent(preview);
+  };
+  nameInput.addEventListener('input', updatePreview);
+  urlInput.addEventListener('input', updatePreview);
+  dialog.querySelector('[data-character-cancel]').addEventListener('click', close);
+  form.addEventListener('submit', (event) => {
+    event.preventDefault();
+    const name = nameInput.value.trim();
+    const rawAvatar = urlInput.value.trim();
+    const showError = (message, input) => {
+      error.textContent = message;
+      error.hidden = false;
+      input.setAttribute('aria-invalid', 'true');
+      input.focus();
+    };
+    if (!name) {
+      showError('名字不能是空的。', nameInput);
+      return;
+    }
+    if (name.length > CHARACTER_NAME_MAX_LENGTH) {
+      showError(`名字最多 ${CHARACTER_NAME_MAX_LENGTH} 个字。`, nameInput);
+      return;
+    }
+    const duplicateName = store.characters.some(
+      (character) =>
+        character.id !== existing?.id &&
+        character.name.toLocaleLowerCase() === name.toLocaleLowerCase(),
+    );
+    if (duplicateName) {
+      showError('已经有同名角色了。', nameInput);
+      return;
+    }
+    if (rawAvatar && !isValidImageUrl(rawAvatar)) {
+      showError('链接要以 https:// 或 http:// 开头。', urlInput);
+      return;
+    }
+    if (editing) {
+      const target = store.characters.find((character) => character.id === existing.id);
+      if (!target) {
+        close();
+        return;
+      }
+      target.name = name;
+      target.avatarUrl = rawAvatar;
+      persist();
+      close();
+      render({ preserveScroll: true });
+      showToast('已保存');
+      return;
+    }
+    const newCharacter = sanitizeCharacter({
+      id: uid('character'),
+      name,
+      avatarUrl: rawAvatar,
+      builtin: false,
+      lines: [],
+    });
+    store.characters.push(newCharacter);
+    store.activeCharacterId = newCharacter.id;
+    clearActiveDialogue();
+    persist();
+    close();
+    render({ preserveScroll: true });
+    showToast('已添加');
+  });
+  nameInput.addEventListener('input', () => {
+    error.hidden = true;
+    nameInput.removeAttribute('aria-invalid');
+  });
+  urlInput.addEventListener('input', () => {
+    error.hidden = true;
+    urlInput.removeAttribute('aria-invalid');
+  });
+  dialog.addEventListener('cancel', (event) => {
+    event.preventDefault();
+    close();
+  });
+  dialog.addEventListener('click', (event) => {
+    if (event.target === dialog) close();
+  });
+  mountDialog(dialog);
+  if (editing) {
+    nameInput.focus();
+    nameInput.setSelectionRange(nameInput.value.length, nameInput.value.length);
+  } else {
+    nameInput.focus();
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Text-file dialogue import                                           */
+/* ------------------------------------------------------------------ */
+
+async function readTxtFile(file) {
+  const buffer = await file.arrayBuffer();
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(buffer);
+  } catch {
+    try {
+      return new TextDecoder('gb18030').decode(buffer);
+    } catch {
+      return new TextDecoder('utf-8').decode(buffer);
+    }
+  }
+}
+
+function importDialogueTxt() {
+  const input = document.createElement('input');
+  input.type = 'file';
+  input.accept = '.txt,text/plain';
+  input.hidden = true;
+  document.body.appendChild(input);
+  const cleanup = () => input.remove();
+
+  input.addEventListener('change', async () => {
+    const file = input.files && input.files[0];
+    cleanup();
+    if (!file) return;
+    if (file.size > 1024 * 1024) {
+      await alertDialog({
+        title: '文件太大啦',
+        messageHtml: '<p>一次不要导入超过 1 MB 的 txt。</p>',
+      });
+      return;
+    }
+    const text = await readTxtFile(file);
+    const parsed = parseDialogueTxt(text);
+    if (!parsed.ok) {
+      await alertDialog({
+        title: parsed.code === 'empty' ? '没有可导入的台词' : '格式不对，没有导入',
+        messageHtml: `<p>${escapeHtml(parsed.error)}</p>`,
+      });
+      return;
+    }
+    const character = getActiveCharacter();
+    const merged = mergeImportedLines(character.lines, parsed.sections);
+    if (merged.totalAdded === 0) {
+      await alertDialog({
+        title: '没有可导入的新台词',
+        messageHtml: '<p>文件里的这些台词都已经存在了。</p>',
+      });
+      return;
+    }
+    const counts = [
+      `开始专注 +${merged.added.start}`,
+      `专注过程中 +${merged.added.during}`,
+      `完成专注 +${merged.added.complete}`,
+    ].join('，');
+    const ok = await confirmDialog({
+      title: '导入台词',
+      messageHtml: `<p class="modal-lead">导入到「${escapeHtml(character.name)}」</p>
+        <p>${counts}</p>
+        ${merged.duplicates ? `<p class="modal-subtle">跳过重复 ${merged.duplicates} 句</p>` : ''}`,
+      confirmText: '导入',
+      cancelText: '取消',
+    });
+    if (!ok) return;
+    const target = getActiveCharacter();
+    if (target.id !== character.id) return;
+    target.lines = merged.lines;
+    persist();
+    render({ preserveScroll: true });
+    showToast(`已导入 ${merged.totalAdded} 句`);
+  });
+  input.addEventListener('cancel', cleanup);
+  input.click();
+}
+
 /* ------------------------------------------------------------------ */
 /* Persistence, backup and settings actions                           */
 /* ------------------------------------------------------------------ */
@@ -795,14 +1133,15 @@ function persist() {
 }
 
 function drawForScene(scene) {
+  const character = getActiveCharacter();
   const { line, recentIds } = drawLine(
-    store.lines,
+    character.lines,
     scene,
-    store.history[scene] || [],
+    character.history[scene] || [],
     store.settings.avoidRepeat,
     Math.random,
   );
-  store.history[scene] = recentIds;
+  character.history[scene] = recentIds;
   return line;
 }
 
@@ -862,7 +1201,7 @@ function pickBackupFile(mode) {
     } catch {
       await alertDialog({
         title: '读不了这个文件',
-        messageHtml: '<p>它不是有效的 JSON 备份，换一个导出的备份文件试试。</p>',
+        messageHtml: '<p>它不是有效的 JSON 备份。</p>',
       });
       return;
     }
@@ -876,14 +1215,14 @@ function pickBackupFile(mode) {
     }
     const summary = summarizeImport(normalized.data);
     const exported = summary.exportedAt ? formatLocalDateTime(summary.exportedAt) : '未知时间';
-    const counts = `<p class="modal-lead">共 <strong>${summary.sessions}</strong> 条专注记录、<strong>${summary.lines}</strong> 句台词。</p>
+    const counts = `<p class="modal-lead">共 <strong>${summary.characters}</strong> 个角色、<strong>${summary.lines}</strong> 句台词、<strong>${summary.sessions}</strong> 条专注记录。</p>
       <p class="modal-subtle">备份导出于：${escapeHtml(exported)}</p>`;
 
     if (mode === 'merge') {
       const ok = await confirmDialog({
         title: '合并这份备份？',
         messageHtml: `${counts}
-          <p>合并只追加本机没有的内容，不会改动本机设置，也不会删掉现有东西。</p>`,
+          <p>只追加缺少的内容，不改本机设置，不删已有内容。</p>`,
         confirmText: '合并导入',
         cancelText: '先不导入',
       });
@@ -893,19 +1232,18 @@ function pickBackupFile(mode) {
       persist();
       render({ preserveScroll: true });
       const added = [];
-      if (merged.addedSessions) added.push(`${merged.addedSessions} 条记录`);
+      if (merged.addedCharacters) added.push(`${merged.addedCharacters} 个角色`);
       if (merged.addedLines) added.push(`${merged.addedLines} 句台词`);
+      if (merged.addedSessions) added.push(`${merged.addedSessions} 条记录`);
       showToast(added.length ? `合并完成：新增了 ${added.join('、')}` : '没有发现需要新增的内容');
       return;
     }
 
-    const extra = store.active
-      ? '目前暂停或进行中的这一轮专注也会被清除。'
-      : '';
+    const extra = store.active ? '目前暂停或进行中的这一轮专注也会被清除。' : '';
     const ok = await confirmDialog({
       title: '覆盖本机数据？',
       messageHtml: `${counts}
-        <p>本机现在的专注记录、台词和设置会被<strong>全部替换</strong>，无法撤销。${extra}</p>`,
+        <p>本机现在的角色、台词、设置和记录会被<strong>全部替换</strong>，无法撤销。${extra}</p>`,
       confirmText: '确认覆盖',
       cancelText: '先不覆盖',
       danger: true,
@@ -915,6 +1253,7 @@ function pickBackupFile(mode) {
     store = overwritten.store;
     celebration = null;
     persist();
+    applyTheme(store.settings.theme);
     render({ preserveScroll: true });
     showToast('已经用备份覆盖本机数据');
   });
@@ -932,32 +1271,6 @@ function toggleSetting(button) {
   if (key === 'wakeLock') syncWakeLock();
 }
 
-function saveAvatarForm(form) {
-  const input = form.querySelector('#avatar-url');
-  const error = form.closest('.avatar-setting')?.querySelector('[data-avatar-error]');
-  const value = input.value.trim();
-  if (value && !isValidImageUrl(value)) {
-    if (error) {
-      error.textContent = '链接要以 https:// 或 http:// 开头，直接粘贴图片地址就行。';
-      error.hidden = false;
-    }
-    input.setAttribute('aria-invalid', 'true');
-    input.focus();
-    return;
-  }
-  store.settings.avatarUrl = value;
-  persist();
-  render({ preserveScroll: true });
-  showToast(value ? '头像链接已保存' : '已恢复默认头像');
-}
-
-function resetAvatar() {
-  store.settings.avatarUrl = '';
-  persist();
-  render({ preserveScroll: true });
-  showToast('已恢复默认头像');
-}
-
 async function installApp() {
   if (!deferredInstallPrompt) return;
   const promptEvent = deferredInstallPrompt;
@@ -971,6 +1284,45 @@ async function installApp() {
     // The browser may reject the prompt if it was already dismissed.
   }
   if (route === 'settings') render({ preserveScroll: true });
+}
+
+/* ------------------------------------------------------------------ */
+/* Character actions                                                   */
+/* ------------------------------------------------------------------ */
+
+function selectCharacter(id) {
+  if (store.activeCharacterId === id) return;
+  const character = store.characters.find((item) => item.id === id);
+  if (!character) return;
+  store.activeCharacterId = id;
+  clearActiveDialogue();
+  persist();
+  render({ preserveScroll: true });
+}
+
+async function deleteCharacterById(id) {
+  const character = store.characters.find((item) => item.id === id);
+  if (!character || character.builtin) return;
+  const wasActive = store.activeCharacterId === id;
+  const wasSessionCharacter = wasActive && Boolean(store.active);
+  const ok = await confirmDialog({
+    title: `删除「${character.name}」？`,
+    messageHtml: `<p>它的 ${character.lines.length} 句台词也会一起删掉。${
+      wasSessionCharacter ? '当前这一轮专注会换回默认角色。' : ''
+    }</p>`,
+    confirmText: '删除',
+    cancelText: '取消',
+    danger: true,
+  });
+  if (!ok) return;
+  store.characters = store.characters.filter((item) => item.id !== id);
+  if (wasActive) {
+    store.activeCharacterId = DEFAULT_CHARACTER_ID;
+    clearActiveDialogue();
+  }
+  persist();
+  render({ preserveScroll: true });
+  showToast('角色已删除');
 }
 
 /* ------------------------------------------------------------------ */
@@ -1098,6 +1450,97 @@ async function syncWakeLock() {
 }
 
 /* ------------------------------------------------------------------ */
+/* Speech: floating text, typewriter, hold and fade                   */
+/* ------------------------------------------------------------------ */
+
+function getSpeechLine() {
+  if (route !== 'focus') return null;
+  if (celebration?.line) {
+    return {
+      text: celebration.line.text,
+      shownAt: Number(celebration.line.shownAt) || 0,
+      owner: 'celebration',
+    };
+  }
+  if (store.active?.dialogue) {
+    return {
+      text: store.active.dialogue.text,
+      shownAt: Number(store.active.dialogue.shownAt) || 0,
+      owner: 'active',
+    };
+  }
+  return null;
+}
+
+/** Update the visible line. Returns true while a line still needs frame updates. */
+function updateSpeechUI(now = Date.now()) {
+  const textEl = document.getElementById('dialogue-text');
+  const liveEl = document.getElementById('speech-live');
+  if (!textEl) return false;
+  const item = getSpeechLine();
+  if (!item) {
+    if (textEl.textContent) textEl.textContent = '';
+    textEl.classList.remove('is-typing', 'is-fading');
+    if (liveEl && liveEl.textContent) liveEl.textContent = '';
+    speechAnnouncedKey = '';
+    return false;
+  }
+
+  const chars = Array.from(item.text);
+  const typeDuration = prefersReducedMotion
+    ? 0
+    : Math.min(chars.length * SPEECH_TYPE_MS, SPEECH_TYPE_MAX_MS);
+  const elapsed = Math.max(0, now - item.shownAt);
+  const totalVisible = typeDuration + SPEECH_HOLD_MS + SPEECH_FADE_MS;
+  const key = `${item.owner}:${item.shownAt}:${item.text}`;
+
+  if (elapsed >= totalVisible) {
+    if (textEl.textContent) textEl.textContent = '';
+    textEl.classList.remove('is-typing', 'is-fading');
+    if (liveEl) liveEl.textContent = '';
+    speechAnnouncedKey = '';
+    if (item.owner === 'active' && store.active?.dialogue) {
+      store.active.dialogue = null;
+      persist();
+    } else if (item.owner === 'celebration' && celebration?.line) {
+      celebration.line = null;
+    }
+    return false;
+  }
+
+  if (speechAnnouncedKey !== key) {
+    speechAnnouncedKey = key;
+    if (liveEl) liveEl.textContent = item.text;
+  }
+
+  let visibleCount;
+  if (typeDuration <= 0 || elapsed >= typeDuration) visibleCount = chars.length;
+  else visibleCount = Math.floor(elapsed / (typeDuration / chars.length));
+  const visibleText = chars.slice(0, visibleCount).join('');
+  if (textEl.textContent !== visibleText) textEl.textContent = visibleText;
+  const typing = typeDuration > 0 && elapsed < typeDuration;
+  const fading = elapsed >= typeDuration + SPEECH_HOLD_MS;
+  textEl.classList.toggle('is-typing', typing);
+  textEl.classList.toggle('is-fading', fading);
+  return true;
+}
+
+function speechLoop() {
+  speechFrame = null;
+  if (updateSpeechUI()) speechFrame = window.requestAnimationFrame(speechLoop);
+}
+
+function syncSpeechNow() {
+  const hasSpeech = updateSpeechUI();
+  if (hasSpeech) {
+    if (speechFrame === null) speechFrame = window.requestAnimationFrame(speechLoop);
+  } else if (speechFrame !== null) {
+    window.cancelAnimationFrame(speechFrame);
+    speechFrame = null;
+  }
+}
+
+/* ------------------------------------------------------------------ */
 /* Timer state and UI refreshes                                       */
 /* ------------------------------------------------------------------ */
 
@@ -1152,7 +1595,7 @@ function finishActiveAsComplete() {
     sessionId: record.id,
     durationSeconds: record.durationSeconds,
     completedAt: record.completedAt,
-    line: line ? { scene: 'complete', text: line.text } : null,
+    line: line ? { scene: 'complete', text: line.text, shownAt: Date.now() } : null,
     needsAlert: true,
   };
   store.active = null;
@@ -1192,7 +1635,7 @@ function startSession(minutes = store.settings.durationMinutes) {
     id: uid('focus'),
     minutes: safeMinutes,
     now,
-    dialogue: line ? { scene: 'start', text: line.text } : null,
+    dialogue: line ? { scene: 'start', text: line.text, shownAt: now } : null,
   });
   persist();
   celebration = null;
@@ -1291,18 +1734,12 @@ function handleCompanionClick() {
   if (!store.active || celebration) return;
   const line = drawForScene('during');
   if (!line) {
-    showToast('「专注过程中」还没有台词，去设置 → 台词库里添一句吧');
+    showToast('还没有台词');
     return;
   }
-  store.active.dialogue = { scene: 'during', text: line.text };
+  store.active.dialogue = { scene: 'during', text: line.text, shownAt: Date.now() };
   persist();
-  const bubble = document.getElementById('speech-bubble');
-  if (!bubble) return;
-  bubble.classList.remove('is-empty');
-  bubble.textContent = line.text;
-  bubble.classList.remove('is-pop');
-  void bubble.offsetWidth;
-  bubble.classList.add('is-pop');
+  syncSpeechNow();
 }
 
 /* ------------------------------------------------------------------ */
@@ -1342,23 +1779,35 @@ function backFromLines() {
   }
 }
 
+function openCharacters() {
+  if (route !== 'settings') return;
+  history.pushState({ route: 'characters', from: 'settings' }, '', '#/characters');
+  route = 'characters';
+  render();
+}
+
+function backFromCharacters() {
+  if (history.state?.from === 'settings') {
+    history.back();
+  } else {
+    history.replaceState({ route: 'settings' }, '', '#/settings');
+    route = 'settings';
+    render();
+  }
+}
+
 function goBack() {
   if (route === 'home') return;
   history.back();
 }
 
-function wireRenderedContent() {
-  document.querySelectorAll('img[data-custom-avatar]').forEach((img) => {
+function wireRenderedContent(root = document) {
+  root.querySelectorAll('img[data-custom-avatar]').forEach((img) => {
     img.addEventListener('error', () => {
       if (img.dataset.fallbackApplied === '1') return;
       img.dataset.fallbackApplied = '1';
       img.removeAttribute('data-custom-avatar');
-      img.src = DEFAULT_AVATAR;
-      const hint = document.querySelector('[data-avatar-error]');
-      if (hint) {
-        hint.textContent = '这张图没加载出来，先用默认头像。检查一下链接，或换一张试试。';
-        hint.hidden = false;
-      }
+      img.src = img.dataset.fallbackSrc || DEFAULT_AVATAR;
     });
   });
 }
@@ -1372,6 +1821,7 @@ function render({ preserveScroll = false } = {}) {
     if (history.state?.route === 'focus') history.replaceState({ route: 'home' }, '', '#/home');
   }
   const safeRoute = ROUTES.includes(route) ? route : 'home';
+  applyTheme(store.settings.theme);
   let html;
   switch (safeRoute) {
     case 'focus':
@@ -1389,6 +1839,9 @@ function render({ preserveScroll = false } = {}) {
     case 'lines':
       html = linesPage();
       break;
+    case 'characters':
+      html = charactersPage();
+      break;
     default:
       html = homePage();
   }
@@ -1398,6 +1851,8 @@ function render({ preserveScroll = false } = {}) {
   else window.scrollTo(0, 0);
   updateDocumentTitle();
   syncWakeLock();
+  speechAnnouncedKey = '';
+  syncSpeechNow();
 }
 
 function handlePopState(event) {
@@ -1480,8 +1935,26 @@ function handleAppClick(event) {
     case 'toggle-setting':
       toggleSetting(target);
       break;
-    case 'reset-avatar':
-      resetAvatar();
+    case 'set-theme':
+      setTheme(target.dataset.theme);
+      break;
+    case 'open-characters':
+      openCharacters();
+      break;
+    case 'characters-back':
+      backFromCharacters();
+      break;
+    case 'select-character':
+      selectCharacter(target.dataset.id);
+      break;
+    case 'add-character':
+      openCharacterDialog(null);
+      break;
+    case 'edit-character':
+      openCharacterDialog(target.dataset.id);
+      break;
+    case 'delete-character':
+      deleteCharacterById(target.dataset.id);
       break;
     case 'open-lines':
       openLines();
@@ -1494,6 +1967,9 @@ function handleAppClick(event) {
       break;
     case 'import-overwrite':
       pickBackupFile('overwrite');
+      break;
+    case 'import-lines':
+      importDialogueTxt();
       break;
     case 'install-app':
       installApp();
@@ -1511,7 +1987,7 @@ function handleAppClick(event) {
       openLineDialog(linesScene, null);
       break;
     case 'edit-line': {
-      const line = store.lines.find((item) => item.id === target.dataset.id);
+      const line = getActiveCharacter().lines.find((item) => item.id === target.dataset.id);
       if (line) openLineDialog(line.scene, line);
       break;
     }
@@ -1524,32 +2000,24 @@ function handleAppClick(event) {
 }
 
 async function deleteLineById(id) {
-  const line = store.lines.find((item) => item.id === id);
+  const character = getActiveCharacter();
+  const line = character.lines.find((item) => item.id === id);
   if (!line) return;
   const ok = await confirmDialog({
     title: '删除这句台词？',
-    messageHtml: `<p class="confirm-quote">“${escapeHtml(line.text)}”</p><p>删掉以后，抽取时就不会再出现它。</p>`,
+    messageHtml: `<p class="confirm-quote">“${escapeHtml(line.text)}”</p>`,
     confirmText: '删除',
-    cancelText: '先留着',
+    cancelText: '取消',
     danger: true,
   });
   if (!ok) return;
-  store.lines = store.lines.filter((item) => item.id !== id);
+  character.lines = character.lines.filter((item) => item.id !== id);
   for (const scene of SCENE_IDS) {
-    store.history[scene] = (store.history[scene] || []).filter((entry) => entry !== id);
+    character.history[scene] = (character.history[scene] || []).filter((entry) => entry !== id);
   }
   persist();
   render({ preserveScroll: true });
-  showToast('删掉啦');
-}
-
-function handleAppSubmit(event) {
-  const form = event.target;
-  if (!(form instanceof HTMLFormElement)) return;
-  if (form.dataset.form === 'avatar') {
-    event.preventDefault();
-    saveAvatarForm(form);
-  }
+  showToast('已删除');
 }
 
 function handleAppChange(event) {
@@ -1578,6 +2046,8 @@ function handleVisibilityChange() {
     handleTick();
     if (route === 'focus' && store.active?.status === 'running') updateFocusUI();
     maybeAlertCompletion();
+    syncSpeechNow();
+    if (swRegistration) swRegistration.update().catch(() => {});
   }
   syncWakeLock();
 }
@@ -1607,12 +2077,72 @@ function initRoute() {
   maybeAlertCompletion();
 }
 
+function showUpdateBanner() {
+  if (document.querySelector('.update-banner')) return;
+  const banner = document.createElement('div');
+  banner.className = 'update-banner';
+  banner.setAttribute('role', 'status');
+  banner.innerHTML =
+    '<span class="update-banner-text">新版本已就绪</span><button class="btn btn-primary btn-small update-banner-button" type="button">更新</button>';
+  banner.querySelector('button').addEventListener('click', () => window.location.reload());
+  document.body.appendChild(banner);
+}
+
+function requestServiceWorkerVersion(worker) {
+  return new Promise((resolve) => {
+    if (!worker || typeof MessageChannel === 'undefined') {
+      resolve('');
+      return;
+    }
+    let settled = false;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      resolve(value);
+    };
+    try {
+      const channel = new MessageChannel();
+      const timer = window.setTimeout(() => finish(''), 1500);
+      channel.port1.onmessage = (event) => {
+        window.clearTimeout(timer);
+        finish(typeof event.data?.version === 'string' ? event.data.version : '');
+      };
+      worker.postMessage({ type: 'GET_VERSION' }, [channel.port2]);
+    } catch {
+      finish('');
+    }
+  });
+}
+
+async function checkServiceWorkerVersion() {
+  if (!('serviceWorker' in navigator)) return;
+  const worker = navigator.serviceWorker.controller;
+  if (!worker) return;
+  const workerVersion = await requestServiceWorkerVersion(worker);
+  if (workerVersion && workerVersion !== APP_VERSION) showUpdateBanner();
+}
+
 function registerServiceWorker() {
   if (!('serviceWorker' in navigator)) return;
+  hadServiceWorkerController = Boolean(navigator.serviceWorker.controller);
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (hadServiceWorkerController) {
+      checkServiceWorkerVersion();
+    } else {
+      // First install: the page already runs the version this worker belongs to.
+      hadServiceWorkerController = true;
+    }
+  });
   const register = () => {
-    navigator.serviceWorker.register('./sw.js').catch(() => {
-      // The app still works online without a service worker.
-    });
+    navigator.serviceWorker
+      .register('./sw.js')
+      .then((registration) => {
+        swRegistration = registration;
+        checkServiceWorkerVersion();
+      })
+      .catch(() => {
+        // The app still works online without a service worker.
+      });
   };
   if (document.readyState === 'complete') register();
   else window.addEventListener('load', register, { once: true });
@@ -1621,16 +2151,19 @@ function registerServiceWorker() {
 function bindEvents() {
   const app = document.getElementById('app');
   app.addEventListener('click', handleAppClick);
-  app.addEventListener('submit', handleAppSubmit);
   app.addEventListener('change', handleAppChange);
   window.addEventListener('popstate', handlePopState);
   document.addEventListener('visibilitychange', handleVisibilityChange);
   window.addEventListener('focus', () => {
     handleTick();
+    syncSpeechNow();
     syncWakeLock();
   });
   window.addEventListener('pageshow', (event) => {
-    if (event.persisted) handleTick();
+    if (event.persisted) {
+      handleTick();
+      syncSpeechNow();
+    }
   });
   document.addEventListener(
     'pointerdown',
@@ -1659,6 +2192,9 @@ function bindEvents() {
 }
 
 function boot() {
+  applyTheme(store.settings.theme);
+  // Persist a v0.1 -> v0.2 migration immediately, so the new shape is not rebuilt on every launch.
+  saveStore(store);
   bindEvents();
   initRoute();
   window.setInterval(handleTick, 250);

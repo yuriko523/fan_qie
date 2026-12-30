@@ -1,11 +1,11 @@
-import { clamp, uid } from './utils.js';
+import { clamp, isValidImageUrl, uid } from './utils.js';
 
 export const APP_NAME = '番茄小窝';
-export const APP_VERSION = '0.1.0';
+export const APP_VERSION = '0.2.0';
 export const STORAGE_KEY = 'fanqie-xiaowo-v1';
 export const BACKUP_APP_ID = 'fanqie-xiaowo';
-export const BACKUP_SCHEMA_VERSION = 1;
-export const STORE_VERSION = 1;
+export const BACKUP_SCHEMA_VERSION = 2;
+export const STORE_VERSION = 2;
 
 export const MIN_DURATION_MINUTES = 1;
 export const MAX_DURATION_MINUTES = 600;
@@ -14,21 +14,32 @@ export const MIN_AVOID_REPEAT = 1;
 export const MAX_AVOID_REPEAT = 20;
 export const DEFAULT_AVOID_REPEAT = 5;
 export const LINE_MAX_LENGTH = 240;
+export const CHARACTER_NAME_MAX_LENGTH = 24;
+export const AVATAR_URL_MAX_LENGTH = 2048;
+export const DEFAULT_CHARACTER_ID = 'default';
+export const DEFAULT_CHARACTER_NAME = '小番茄';
+
+export const THEMES = [
+  { id: 'cream', name: '奶油' },
+  { id: 'minimal', name: '极简' },
+];
+export const THEME_IDS = THEMES.map((theme) => theme.id);
+export const DEFAULT_THEME = 'cream';
 
 export const SCENES = [
-  { id: 'start', name: '开始专注', hint: '每一轮开始时，自动冒一句' },
-  { id: 'during', name: '专注过程中', hint: '点小头像时，随机说一句' },
-  { id: 'complete', name: '完成专注', hint: '倒计时结束时，自动冒一句' },
+  { id: 'start', name: '开始专注' },
+  { id: 'during', name: '专注过程中' },
+  { id: 'complete', name: '完成专注' },
 ];
 export const SCENE_IDS = SCENES.map((scene) => scene.id);
 export const SCENE_NAMES = Object.fromEntries(SCENES.map((scene) => [scene.id, scene.name]));
 
 export const DEFAULT_SETTINGS = Object.freeze({
+  theme: DEFAULT_THEME,
   wakeLock: true,
   sound: true,
   vibrate: true,
   avoidRepeat: DEFAULT_AVOID_REPEAT,
-  avatarUrl: '',
   durationMinutes: DEFAULT_DURATION_MINUTES,
 });
 
@@ -67,30 +78,29 @@ export const DEFAULT_LINES = Object.freeze([
   { id: 'complete-10', scene: 'complete', text: '辛苦啦，喝口水，慢慢来。' },
 ]);
 
-export function defaultStore() {
-  return {
-    version: STORE_VERSION,
-    settings: { ...DEFAULT_SETTINGS },
-    lines: DEFAULT_LINES.map((line) => ({ ...line })),
-    history: { start: [], during: [], complete: [] },
-    sessions: [],
-    active: null,
-  };
+function cleanAvatarUrl(value) {
+  if (typeof value !== 'string') return '';
+  const url = value.trim().slice(0, AVATAR_URL_MAX_LENGTH);
+  if (!url) return '';
+  return isValidImageUrl(url) ? url : '';
+}
+
+function emptyHistory() {
+  return { start: [], during: [], complete: [] };
 }
 
 export function sanitizeSettings(raw) {
   const source = raw && typeof raw === 'object' ? raw : {};
   const duration = Number(source.durationMinutes);
   const avoidRepeat = Number(source.avoidRepeat);
-  const avatarUrl = typeof source.avatarUrl === 'string' ? source.avatarUrl.trim().slice(0, 2048) : '';
   return {
+    theme: THEME_IDS.includes(source.theme) ? source.theme : DEFAULT_THEME,
     wakeLock: typeof source.wakeLock === 'boolean' ? source.wakeLock : DEFAULT_SETTINGS.wakeLock,
     sound: typeof source.sound === 'boolean' ? source.sound : DEFAULT_SETTINGS.sound,
     vibrate: typeof source.vibrate === 'boolean' ? source.vibrate : DEFAULT_SETTINGS.vibrate,
     avoidRepeat: Number.isFinite(avoidRepeat)
       ? clamp(Math.round(avoidRepeat), MIN_AVOID_REPEAT, MAX_AVOID_REPEAT)
       : DEFAULT_SETTINGS.avoidRepeat,
-    avatarUrl,
     durationMinutes: Number.isFinite(duration)
       ? clamp(Math.round(duration), MIN_DURATION_MINUTES, MAX_DURATION_MINUTES)
       : DEFAULT_SETTINGS.durationMinutes,
@@ -141,6 +151,76 @@ export function sanitizeHistory(raw, lines = null) {
   return result;
 }
 
+/**
+ * Sanitize one companion character. The default character is the only built-in one;
+ * every other character can be removed by the user.
+ */
+export function sanitizeCharacter(raw, { forceDefault = false } = {}) {
+  const source = raw && typeof raw === 'object' ? raw : {};
+  const isDefault = forceDefault || source.id === DEFAULT_CHARACTER_ID;
+  const id = isDefault
+    ? DEFAULT_CHARACTER_ID
+    : typeof source.id === 'string' && source.id.trim()
+      ? source.id.trim().slice(0, 80)
+      : uid('character');
+  const rawName = typeof source.name === 'string' ? source.name.trim().slice(0, CHARACTER_NAME_MAX_LENGTH) : '';
+  const name = rawName || (isDefault ? DEFAULT_CHARACTER_NAME : '新角色');
+  const lines = sanitizeLines(source.lines, {
+    fallbackToDefault: isDefault && source.lines === undefined,
+  });
+  return {
+    id,
+    name,
+    builtin: isDefault,
+    avatarUrl: cleanAvatarUrl(source.avatarUrl),
+    lines,
+    history: sanitizeHistory(source.history, lines),
+  };
+}
+
+export function sanitizeCharacters(raw) {
+  const source = Array.isArray(raw) ? raw : [];
+  const result = [];
+  const seenIds = new Set();
+  let hasDefault = false;
+
+  for (const item of source) {
+    if (!item || typeof item !== 'object') continue;
+    const isDefaultItem = !hasDefault && item.id === DEFAULT_CHARACTER_ID;
+    if (isDefaultItem) {
+      hasDefault = true;
+      result.push(sanitizeCharacter(item, { forceDefault: true }));
+      seenIds.add(DEFAULT_CHARACTER_ID);
+      continue;
+    }
+    const character = sanitizeCharacter(item);
+    if (character.id === DEFAULT_CHARACTER_ID || seenIds.has(character.id)) {
+      character.id = uid('character');
+    }
+    character.builtin = false;
+    seenIds.add(character.id);
+    result.push(character);
+  }
+
+  if (!hasDefault) {
+    result.unshift(sanitizeCharacter({}, { forceDefault: true }));
+  } else {
+    const defaultIndex = result.findIndex((character) => character.id === DEFAULT_CHARACTER_ID);
+    if (defaultIndex > 0) {
+      const [defaultCharacter] = result.splice(defaultIndex, 1);
+      result.unshift(defaultCharacter);
+    }
+  }
+  return result;
+}
+
+export function resolveActiveCharacterId(characters, wantedId) {
+  if (Array.isArray(characters) && characters.some((character) => character.id === wantedId)) {
+    return wantedId;
+  }
+  return DEFAULT_CHARACTER_ID;
+}
+
 export function sanitizeSessions(raw) {
   if (!Array.isArray(raw)) return [];
   const result = [];
@@ -155,7 +235,7 @@ export function sanitizeSessions(raw) {
       completedAt = Date.parse(item.completedAt);
     }
     if (!Number.isFinite(completedAt) || completedAt <= 0) continue;
-    let id = typeof item.id === 'string' && item.id.trim() ? item.id.trim().slice(0, 80) : uid('session');
+    const id = typeof item.id === 'string' && item.id.trim() ? item.id.trim().slice(0, 80) : uid('session');
     if (seenIds.has(id)) continue;
     const recordKey = `${Math.round(duration)}@${Math.round(completedAt)}`;
     if (seenRecords.has(recordKey)) continue;
@@ -183,7 +263,11 @@ export function sanitizeActive(raw) {
   if (raw.dialogue && typeof raw.dialogue === 'object' && typeof raw.dialogue.text === 'string') {
     const text = raw.dialogue.text.trim().slice(0, LINE_MAX_LENGTH);
     const scene = SCENE_IDS.includes(raw.dialogue.scene) ? raw.dialogue.scene : null;
-    if (text && scene) dialogue = { scene, text };
+    const shownAt = Number(raw.dialogue.shownAt);
+    if (text && scene) {
+      // Older v0.1 sessions did not store shownAt; treat those as already expired.
+      dialogue = { scene, text, shownAt: Number.isFinite(shownAt) && shownAt > 0 ? Math.round(shownAt) : 0 };
+    }
   }
   if (status === 'running') {
     const endsAt = Number(raw.endsAt);
@@ -209,29 +293,80 @@ export function sanitizeActive(raw) {
   };
 }
 
+/**
+ * Accepts either a v0.2 store or a v0.1 store. v0.1's single line library,
+ * repeat history and avatar become the built-in default character.
+ */
+export function sanitizeStoreData(raw) {
+  if (!raw || typeof raw !== 'object') return defaultStore();
+  const settings = sanitizeSettings(raw.settings);
+  let characters;
+  let activeCharacterId;
+
+  if (Array.isArray(raw.characters)) {
+    characters = sanitizeCharacters(raw.characters);
+    activeCharacterId = resolveActiveCharacterId(characters, raw.activeCharacterId);
+  } else {
+    const legacySettings = raw.settings && typeof raw.settings === 'object' ? raw.settings : {};
+    const lines = sanitizeLines(raw.lines, { fallbackToDefault: raw.lines === undefined });
+    const legacyDefault = sanitizeCharacter(
+      {
+        id: DEFAULT_CHARACTER_ID,
+        name: DEFAULT_CHARACTER_NAME,
+        avatarUrl: legacySettings.avatarUrl,
+        lines,
+        history: raw.history,
+      },
+      { forceDefault: true },
+    );
+    characters = [legacyDefault];
+    activeCharacterId = DEFAULT_CHARACTER_ID;
+  }
+
+  return {
+    version: STORE_VERSION,
+    settings,
+    characters,
+    activeCharacterId,
+    sessions: sanitizeSessions(raw.sessions),
+    active: sanitizeActive(raw.active),
+  };
+}
+
+export function makeDefaultCharacter() {
+  return {
+    id: DEFAULT_CHARACTER_ID,
+    name: DEFAULT_CHARACTER_NAME,
+    builtin: true,
+    avatarUrl: '',
+    lines: DEFAULT_LINES.map((line) => ({ ...line })),
+    history: emptyHistory(),
+  };
+}
+
+export function defaultStore() {
+  return {
+    version: STORE_VERSION,
+    settings: { ...DEFAULT_SETTINGS },
+    characters: [makeDefaultCharacter()],
+    activeCharacterId: DEFAULT_CHARACTER_ID,
+    sessions: [],
+    active: null,
+  };
+}
+
 export function loadStore() {
-  const base = defaultStore();
   let rawText = null;
   try {
     rawText = localStorage.getItem(STORAGE_KEY);
   } catch {
-    return base;
+    return defaultStore();
   }
-  if (!rawText) return base;
+  if (!rawText) return defaultStore();
   try {
-    const raw = JSON.parse(rawText);
-    if (!raw || typeof raw !== 'object') return base;
-    const lines = sanitizeLines(raw.lines, { fallbackToDefault: true });
-    return {
-      version: STORE_VERSION,
-      settings: sanitizeSettings(raw.settings),
-      lines,
-      history: sanitizeHistory(raw.history, lines),
-      sessions: sanitizeSessions(raw.sessions),
-      active: sanitizeActive(raw.active),
-    };
+    return sanitizeStoreData(JSON.parse(rawText));
   } catch {
-    return base;
+    return defaultStore();
   }
 }
 
