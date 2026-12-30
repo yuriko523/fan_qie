@@ -1,5 +1,5 @@
 // Bump this together with APP_VERSION in js/data.js whenever you publish changes.
-const VERSION = '0.2.0';
+const VERSION = '0.2.1';
 const CACHE_PREFIX = 'fanqie-xiaowo-';
 const CACHE_NAME = `${CACHE_PREFIX}shell-${VERSION}`;
 const IMAGE_CACHE_NAME = `${CACHE_PREFIX}images-${VERSION}`;

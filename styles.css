@@ -1707,7 +1707,7 @@ button.time-chip:active {
   gap: 12px;
 }
 
-.theme-segmented {
+.theme-row .theme-segmented {
   grid-template-columns: repeat(2, 1fr);
   flex-shrink: 0;
   width: 154px;
