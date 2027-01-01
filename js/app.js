@@ -68,13 +68,18 @@ const SPEECH_HOLD_MS = 5000;
 const SPEECH_FADE_MS = 400;
 const THEME_COLORS = { cream: '#FAF4E8', minimal: '#F2F1EE' };
 const FOREST_GRASS_IMAGE = './assets/forest/grass-block.png';
-const FOREST_TREE_IMAGES = {
-  1: './assets/forest/tree-15.png',
-  2: './assets/forest/tree-25.png',
-  3: './assets/forest/tree-60.png',
-  4: './assets/forest/tree-120.png',
-  5: './assets/forest/tree-120plus.png',
-};
+// The ranges here mirror tierForDuration() in forest.js and are also shown in
+// the info dialog, so keep them in sync if the tree tiers ever change.
+const FOREST_TREE_TIERS = [
+  { tier: 1, name: '15 分钟树', range: '不到 20 分钟', image: './assets/forest/tree-15.png' },
+  { tier: 2, name: '25 分钟树', range: '20–44 分钟', image: './assets/forest/tree-25.png' },
+  { tier: 3, name: '1 小时树', range: '45–89 分钟', image: './assets/forest/tree-60.png' },
+  { tier: 4, name: '2 小时树', range: '90–120 分钟', image: './assets/forest/tree-120.png' },
+  { tier: 5, name: '2 小时以上树', range: '超过 120 分钟', image: './assets/forest/tree-120plus.png' },
+];
+const FOREST_TREE_IMAGES = Object.fromEntries(
+  FOREST_TREE_TIERS.map((item) => [item.tier, item.image]),
+);
 const FOREST_TILE_W = 160;
 const FOREST_TILE_H = 78;
 const FOREST_COLS = 6;
@@ -402,7 +407,10 @@ function forestPage(now = new Date()) {
 
   return `<main class="screen page-screen forest-screen">
     ${pageTop()}
-    <h1 class="page-title">森林</h1>
+    <div class="forest-heading">
+      <h1 class="page-title">森林</h1>
+      <button class="icon-btn forest-info-btn" type="button" data-action="forest-info" aria-label="查看五种树对应的时长" aria-haspopup="dialog">${icon('info')}</button>
+    </div>
     <p class="page-lead">每个月，都会有一片自己的小森林。</p>
     <div class="forest-month-nav">
       <button class="icon-btn forest-nav-btn" type="button" data-action="forest-prev-month" aria-label="上个月"${canPrev ? '' : ' disabled'}>${icon('chevron-left')}</button>
@@ -412,14 +420,64 @@ function forestPage(now = new Date()) {
       </div>
       <button class="icon-btn forest-nav-btn" type="button" data-action="forest-next-month" aria-label="下个月"${canNext ? '' : ' disabled'}>${icon('chevron-right')}</button>
     </div>
-    <section class="forest-stage" aria-label="${escapeHtml(label)}的森林">
-      ${forestSceneMarkup(slots, label, treeCount)}
-    </section>
-    <div class="forest-status">
-      <span>已种 <strong>${treeCount}</strong> / 36 棵</span>
+    <div class="forest-fill">
+      <section class="forest-stage" aria-label="${escapeHtml(label)}的森林">
+        ${forestSceneMarkup(slots, label, treeCount)}
+      </section>
+      <div class="forest-status">
+        <span>已种 <strong>${treeCount}</strong> / 36 棵</span>
+      </div>
     </div>
     ${bottomNav('forest')}
   </main>`;
+}
+
+function openForestInfo() {
+  const titleId = uid('dialog-title');
+  const descId = uid('dialog-desc');
+  const dialog = document.createElement('dialog');
+  dialog.className = 'modal-dialog forest-info-dialog';
+  dialog.setAttribute('aria-labelledby', titleId);
+  dialog.setAttribute('aria-describedby', descId);
+  const rows = FOREST_TREE_TIERS.map(
+    (item) => `<li class="forest-tier-row">
+      <span class="forest-tier-art"><img src="${item.image}" alt="" width="48" height="48" draggable="false"></span>
+      <span class="forest-tier-copy">
+        <strong class="forest-tier-name">${escapeHtml(item.name)}</strong>
+        <span class="forest-tier-range">${escapeHtml(item.range)}</span>
+      </span>
+    </li>`,
+  ).join('');
+  dialog.innerHTML = `<div class="modal-card forest-info-card">
+    <div class="forest-info-head">
+      <h2 class="modal-title" id="${titleId}">树的时长对照</h2>
+      <button class="forest-info-close" type="button" data-forest-info-close aria-label="关闭">${icon('close')}</button>
+    </div>
+    <p class="modal-sub" id="${descId}">这一轮专注了多久，就种下哪一棵。</p>
+    <ul class="forest-tier-list" aria-label="五种树与对应的时长">${rows}</ul>
+    <div class="modal-actions">
+      <button class="btn btn-primary btn-wide" type="button" data-forest-info-ok>知道了</button>
+    </div>
+  </div>`;
+  let closed = false;
+  const finish = () => {
+    if (closed) return;
+    closed = true;
+    closeDialog(dialog);
+  };
+  dialog.addEventListener('cancel', (event) => {
+    event.preventDefault();
+    finish();
+  });
+  dialog.addEventListener('click', (event) => {
+    if (event.target === dialog) finish();
+  });
+  const closeButton = dialog.querySelector('[data-forest-info-close]');
+  const okButton = dialog.querySelector('[data-forest-info-ok]');
+  closeButton?.addEventListener('click', finish);
+  okButton?.addEventListener('click', finish);
+  mountDialog(dialog);
+  okButton?.focus();
 }
 
 function statsPage(now = new Date()) {
@@ -2018,6 +2076,9 @@ function handleAppClick(event) {
       break;
     case 'forest-next-month':
       shiftForestMonth(1);
+      break;
+    case 'forest-info':
+      openForestInfo();
       break;
     case 'select-lines-scene':
       if (SCENE_IDS.includes(target.dataset.scene)) {

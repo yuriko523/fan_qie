@@ -2,7 +2,7 @@ import { clamp, isValidImageUrl, uid } from './utils.js';
 import { FOREST_CELL_COUNT } from './forest.js';
 
 export const APP_NAME = '番茄小窝';
-export const APP_VERSION = '0.3.0';
+export const APP_VERSION = '0.3.1';
 export const STORAGE_KEY = 'fanqie-xiaowo-v1';
 export const BACKUP_APP_ID = 'fanqie-xiaowo';
 export const BACKUP_SCHEMA_VERSION = 3;
