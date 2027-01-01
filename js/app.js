@@ -37,6 +37,14 @@ import {
 } from './backup.js';
 import { mergeImportedLines, parseDialogueTxt } from './importer.js';
 import {
+  ensureForestAssignments,
+  formatMonthKey,
+  getForestForMonth,
+  getForestMonthRange,
+  resolveForestMonthKey,
+  shiftMonthKey,
+} from './forest.js';
+import {
   escapeHtml,
   formatClock,
   formatDecimalHours,
@@ -59,6 +67,18 @@ const SPEECH_TYPE_MAX_MS = 4000;
 const SPEECH_HOLD_MS = 5000;
 const SPEECH_FADE_MS = 400;
 const THEME_COLORS = { cream: '#FAF4E8', minimal: '#F2F1EE' };
+const FOREST_GRASS_IMAGE = './assets/forest/grass-block.png';
+const FOREST_TREE_IMAGES = {
+  1: './assets/forest/tree-15.png',
+  2: './assets/forest/tree-25.png',
+  3: './assets/forest/tree-60.png',
+  4: './assets/forest/tree-120.png',
+  5: './assets/forest/tree-120plus.png',
+};
+const FOREST_TILE_W = 160;
+const FOREST_TILE_H = 78;
+const FOREST_COLS = 6;
+const FOREST_ROWS = 6;
 const PRESETS = [
   { minutes: 15, num: '15', unit: '分钟', tag: '短一点' },
   { minutes: 25, num: '25', unit: '分钟', tag: '刚刚好' },
@@ -96,6 +116,7 @@ let speechFrame = null;
 let speechAnnouncedKey = '';
 let swRegistration = null;
 let hadServiceWorkerController = false;
+let forestMonthKey = null;
 
 /* ------------------------------------------------------------------ */
 /* Characters, avatar and theme helpers                               */
@@ -347,55 +368,56 @@ function completionPage() {
 /* Forest placeholder, stats, settings, line library, characters       */
 /* ------------------------------------------------------------------ */
 
-function emptyForestSvg() {
-  const cols = 4;
-  const rows = 4;
-  const w = 62;
-  const h = 31;
-  const ox = 160;
-  const oy = 32;
-  const tiles = [];
-  for (let sum = 0; sum <= cols + rows - 2; sum += 1) {
-    for (let i = Math.max(0, sum - (rows - 1)); i <= Math.min(cols - 1, sum); i += 1) {
-      const j = sum - i;
-      const cx = ox + ((i - j) * w) / 2;
-      const cy = oy + ((i + j) * h) / 2;
-      const points = [
-        `${cx},${(cy - h / 2).toFixed(1)}`,
-        `${(cx + w / 2).toFixed(1)},${cy.toFixed(1)}`,
-        `${cx},${(cy + h / 2).toFixed(1)}`,
-        `${(cx - w / 2).toFixed(1)},${cy.toFixed(1)}`,
-      ].join(' ');
-      const fill = (i + j) % 2 === 0 ? '#F7EDDE' : '#F0E3CF';
-      tiles.push(`<polygon points="${points}" fill="${fill}" stroke="#E3D2BA" stroke-width="1.2"/>`);
+function forestSceneMarkup(slots, monthLabel, treeCount) {
+  const parts = [];
+  for (let total = 0; total <= FOREST_COLS + FOREST_ROWS - 2; total += 1) {
+    for (let i = Math.max(0, total - (FOREST_ROWS - 1)); i <= Math.min(FOREST_COLS - 1, total); i += 1) {
+      const j = total - i;
+      const x = (i - j) * FOREST_TILE_W;
+      const y = (i + j) * FOREST_TILE_H;
+      parts.push(
+        `<image class="forest-ground" href="${FOREST_GRASS_IMAGE}" x="${x}" y="${y}" width="512" height="512" draggable="false"/>`,
+      );
+      const tree = slots[j * FOREST_COLS + i];
+      if (tree) {
+        parts.push(
+          `<image class="forest-tree" href="${FOREST_TREE_IMAGES[tree.tier]}" x="${x}" y="${y}" width="512" height="512" draggable="false"/>`,
+        );
+      }
     }
   }
-  const sproutX = ox + (1 - 2) * (w / 2);
-  const sproutY = oy + 3 * (h / 2) - 2;
-  return `<svg class="forest-svg" viewBox="0 0 320 156" aria-hidden="true">
-    ${tiles.join('')}
-    <ellipse cx="${sproutX}" cy="${sproutY + 1}" rx="17" ry="6" fill="#C9AD8D" opacity="0.28"/>
-    <g transform="translate(${sproutX} ${sproutY})">
-      <path d="M0 0c-1-8-1-15 1-23" fill="none" stroke="#4F6A4D" stroke-width="3" stroke-linecap="round"/>
-      <path d="M1-15c-10-1-15-6-16-14 9 0 15 4 16 14Z" fill="#708B65"/>
-      <path d="M1-20c1-10 7-15 17-16-1 9-7 15-17 16Z" fill="#557450"/>
-    </g>
-  </svg>`;
+  const label = `${monthLabel}的森林，共 ${treeCount} 棵树`;
+  return `<svg class="forest-scene" viewBox="-728 0 1968 1300" role="img" aria-label="${escapeHtml(label)}">${parts.join('')}</svg>`;
 }
 
-function forestPage() {
+function forestPage(now = new Date()) {
+  const range = getForestMonthRange(store.sessions, now);
+  forestMonthKey = resolveForestMonthKey(forestMonthKey, store.sessions, now);
+  const slots = getForestForMonth(store.sessions, forestMonthKey);
+  const treeCount = slots.filter(Boolean).length;
+  const label = formatMonthKey(forestMonthKey);
+  const isCurrent = forestMonthKey === range.current;
+  const canPrev = forestMonthKey > range.earliest;
+  const canNext = forestMonthKey < range.current;
+
   return `<main class="screen page-screen forest-screen">
     ${pageTop()}
     <h1 class="page-title">森林</h1>
-    <p class="page-lead">以后，每个月都会有一片自己的小森林。</p>
-    <section class="forest-card">
-      <div class="forest-art">${emptyForestSvg()}</div>
-      <div class="forest-copy">
-        <span class="pill-note">${icon('sprout')} 小森林还在发芽</span>
-        <h2>先攒着，等你来种</h2>
-        <button class="btn btn-secondary btn-small" type="button" data-action="go-home">去专注一会儿</button>
+    <p class="page-lead">每个月，都会有一片自己的小森林。</p>
+    <div class="forest-month-nav">
+      <button class="icon-btn forest-nav-btn" type="button" data-action="forest-prev-month" aria-label="上个月"${canPrev ? '' : ' disabled'}>${icon('chevron-left')}</button>
+      <div class="forest-month-label">
+        <span>${label}</span>
+        ${isCurrent ? '<span class="forest-month-badge">本月</span>' : ''}
       </div>
+      <button class="icon-btn forest-nav-btn" type="button" data-action="forest-next-month" aria-label="下个月"${canNext ? '' : ' disabled'}>${icon('chevron-right')}</button>
+    </div>
+    <section class="forest-stage" aria-label="${escapeHtml(label)}的森林">
+      ${forestSceneMarkup(slots, label, treeCount)}
     </section>
+    <div class="forest-status">
+      <span>已种 <strong>${treeCount}</strong> / 36 棵</span>
+    </div>
     ${bottomNav('forest')}
   </main>`;
 }
@@ -1229,6 +1251,7 @@ function pickBackupFile(mode) {
       if (!ok) return;
       const merged = mergeImport(store, normalized.data);
       store = merged.store;
+      forestMonthKey = null;
       persist();
       render({ preserveScroll: true });
       const added = [];
@@ -1252,6 +1275,7 @@ function pickBackupFile(mode) {
     const overwritten = overwriteImport(store, normalized.data);
     store = overwritten.store;
     celebration = null;
+    forestMonthKey = null;
     persist();
     applyTheme(store.settings.theme);
     render({ preserveScroll: true });
@@ -1590,6 +1614,8 @@ function finishActiveAsComplete() {
     store.sessions.push(record);
   }
   store.sessions.sort((a, b) => a.completedAt - b.completedAt);
+  ensureForestAssignments(store.sessions);
+  forestMonthKey = null;
   const line = drawForScene('complete');
   celebration = {
     sessionId: record.id,
@@ -1740,6 +1766,16 @@ function handleCompanionClick() {
   store.active.dialogue = { scene: 'during', text: line.text, shownAt: Date.now() };
   persist();
   syncSpeechNow();
+}
+
+function shiftForestMonth(delta) {
+  const now = new Date();
+  const range = getForestMonthRange(store.sessions, now);
+  const currentKey = resolveForestMonthKey(forestMonthKey, store.sessions, now);
+  const nextKey = shiftMonthKey(currentKey, delta);
+  if (nextKey < range.earliest || nextKey > range.current) return;
+  forestMonthKey = nextKey;
+  render({ preserveScroll: true });
 }
 
 /* ------------------------------------------------------------------ */
@@ -1977,6 +2013,12 @@ function handleAppClick(event) {
     case 'lines-back':
       backFromLines();
       break;
+    case 'forest-prev-month':
+      shiftForestMonth(-1);
+      break;
+    case 'forest-next-month':
+      shiftForestMonth(1);
+      break;
     case 'select-lines-scene':
       if (SCENE_IDS.includes(target.dataset.scene)) {
         linesScene = target.dataset.scene;
@@ -2193,7 +2235,9 @@ function bindEvents() {
 
 function boot() {
   applyTheme(store.settings.theme);
-  // Persist a v0.1 -> v0.2 migration immediately, so the new shape is not rebuilt on every launch.
+  // Persist migrations (v0.1/v0.2 -> v0.3) and backfill forest trees once.
+  ensureForestAssignments(store.sessions);
+  forestMonthKey = null;
   saveStore(store);
   bindEvents();
   initRoute();

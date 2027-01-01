@@ -1,11 +1,12 @@
 import { clamp, isValidImageUrl, uid } from './utils.js';
+import { FOREST_CELL_COUNT } from './forest.js';
 
 export const APP_NAME = '番茄小窝';
-export const APP_VERSION = '0.2.1';
+export const APP_VERSION = '0.3.0';
 export const STORAGE_KEY = 'fanqie-xiaowo-v1';
 export const BACKUP_APP_ID = 'fanqie-xiaowo';
-export const BACKUP_SCHEMA_VERSION = 2;
-export const STORE_VERSION = 2;
+export const BACKUP_SCHEMA_VERSION = 3;
+export const STORE_VERSION = 3;
 
 export const MIN_DURATION_MINUTES = 1;
 export const MAX_DURATION_MINUTES = 600;
@@ -241,11 +242,20 @@ export function sanitizeSessions(raw) {
     if (seenRecords.has(recordKey)) continue;
     seenIds.add(id);
     seenRecords.add(recordKey);
-    result.push({
+    const record = {
       id,
       durationSeconds: Math.max(1, Math.round(duration)),
       completedAt: Math.round(completedAt),
-    });
+    };
+    if (item.treeSlot === null) {
+      record.treeSlot = null;
+    } else if (Object.hasOwn(item, 'treeSlot') && item.treeSlot !== undefined) {
+      const slot = Number(item.treeSlot);
+      if (Number.isInteger(slot) && slot >= 0 && slot < FOREST_CELL_COUNT) {
+        record.treeSlot = slot;
+      }
+    }
+    result.push(record);
   }
   return result.sort((a, b) => a.completedAt - b.completedAt);
 }

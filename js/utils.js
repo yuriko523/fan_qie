@@ -110,6 +110,11 @@ export function localDateKey(value) {
   return `${date.getFullYear()}-${month}-${day}`;
 }
 
+export function localMonthKey(value) {
+  const date = new Date(value);
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}`;
+}
+
 export function formatMonthDay(date) {
   return `${date.getMonth() + 1}月${date.getDate()}日`;
 }

@@ -12,6 +12,7 @@ import {
   sanitizeSettings,
   STORE_VERSION,
 } from './data.js';
+import { ensureForestAssignments } from './forest.js';
 import { uid } from './utils.js';
 
 function cloneHistory(history) {
@@ -83,13 +84,17 @@ export function normalizeBackup(raw) {
   const sessions = sanitizeSessions(raw.sessions);
   let characters;
   let activeCharacterId;
-  let sourceSchemaVersion = 1;
+  const rawSchemaVersion = Number(raw.schemaVersion);
+  const sourceSchemaVersion = Number.isFinite(rawSchemaVersion)
+    ? rawSchemaVersion
+    : Array.isArray(raw.characters)
+      ? 2
+      : 1;
 
   if (Array.isArray(raw.characters)) {
     // v0.2 backup with companion characters.
     characters = sanitizeCharacters(raw.characters);
     activeCharacterId = resolveActiveCharacterId(characters, raw.activeCharacterId);
-    sourceSchemaVersion = 2;
   } else if (Array.isArray(raw.lines)) {
     // v0.1 backup: one line library + one avatar becomes the default character.
     const legacySettings = raw.settings && typeof raw.settings === 'object' ? raw.settings : {};
@@ -152,6 +157,7 @@ export function mergeImport(store, imported) {
     sessions: store.sessions.map((session) => ({ ...session })),
     active: store.active,
   };
+  const localSessionIds = new Set(store.sessions.map((session) => session.id));
 
   let addedLines = 0;
   let addedCharacters = 0;
@@ -186,6 +192,9 @@ export function mergeImport(store, imported) {
     addedSessions += 1;
   }
   next.sessions.sort((a, b) => a.completedAt - b.completedAt);
+  // Local trees keep their positions; imported trees fill empty slots in the
+  // same month, or simply move to the next free slot if two devices collided.
+  ensureForestAssignments(next.sessions, { protectedIds: localSessionIds });
 
   return { store: next, addedLines, addedSessions, addedCharacters };
 }
@@ -204,5 +213,6 @@ export function overwriteImport(store, imported) {
       .sort((a, b) => a.completedAt - b.completedAt),
     active: null,
   };
+  ensureForestAssignments(next.sessions);
   return { store: next, clearedActive: Boolean(store.active) };
 }

@@ -1,5 +1,5 @@
 // Bump this together with APP_VERSION in js/data.js whenever you publish changes.
-const VERSION = '0.2.1';
+const VERSION = '0.3.0';
 const CACHE_PREFIX = 'fanqie-xiaowo-';
 const CACHE_NAME = `${CACHE_PREFIX}shell-${VERSION}`;
 const IMAGE_CACHE_NAME = `${CACHE_PREFIX}images-${VERSION}`;
@@ -17,9 +17,16 @@ const APP_SHELL = [
   './js/dialogue.js',
   './js/stats.js',
   './js/importer.js',
+  './js/forest.js',
   './js/backup.js',
   './js/utils.js',
   './assets/avatar-default.svg',
+  './assets/forest/grass-block.png',
+  './assets/forest/tree-15.png',
+  './assets/forest/tree-25.png',
+  './assets/forest/tree-60.png',
+  './assets/forest/tree-120.png',
+  './assets/forest/tree-120plus.png',
   './icons/favicon-32.png',
   './icons/icon-180.png',
   './icons/icon-192.png',
